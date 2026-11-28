@@ -5,6 +5,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 -->
 
+> [!IMPORTANT]
+> **This is OSTADJ2F/Lichii, an unofficial fork of [zortos293/Lichii](https://github.com/zortos293/Lichii) dedicated to [RenoDX](https://github.com/clshortfuse/renodx) support.**
+> It is not the main Lichii project. Builds from this fork are on [this fork's releases page](https://github.com/OSTADJ2F/Lichii/releases); for regular Lichii, use the [upstream releases](https://github.com/zortos293/Lichii/releases).
+>
+> What this fork adds, on the [`starfox`](https://github.com/OSTADJ2F/Lichii/tree/starfox) branch:
+> - **Built-in RenoDX Compositor patches** for Ocarina of Time and Star Fox. Each game's display buffer gets a wider float format for RenoDX, so you don't install a separate IPS mod. They're off by default: check **RenoDX Compositor (built-in)** in the game's Add-Ons, then restart the game.
+> - **Star Fox HDR fixes**: HDR boot, HDR cutscenes, and cutscenes with RenoDX's RGBA16F colour.
+>
+> The RenoDX add-ons themselves are not included. Install [ReShade](https://reshade.me) with add-on support for `lichii.exe`, and put the game's `.addon64` next to it.
+> The rest of this README is upstream's and refers to the main project.
+
 <h2 align="center">⚠️ Lichii has no official website ⚠️</h2>
 
 > [!CAUTION]
