@@ -279,6 +279,7 @@ add_executable(tests
     core/nup_read_bench.cpp
     core/nup_zstd_read.cpp
     core/nx2_image_layout.cpp
+    core/starfox_graphics.cpp
     core/nx2_movie_clock.cpp
     core/nx2_video_input_queue.cpp
     core/font_merge.cpp

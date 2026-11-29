@@ -151,6 +151,8 @@ add_library(core STATIC
     file_sys/romfs.cpp
     file_sys/romfs.h
     file_sys/romfs_factory.cpp
+    file_sys/starfox_graphics.cpp
+    file_sys/starfox_graphics.h
     file_sys/romfs_factory.h
     file_sys/savedata_factory.cpp
     file_sys/savedata_factory.h

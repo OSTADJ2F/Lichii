@@ -74,6 +74,7 @@
 #include "lichii/configuration/configure_network.h"
 #include "lichii/configuration/configure_per_game.h"
 #include "lichii/configuration/configure_per_game_addons.h"
+#include "lichii/configuration/configure_starfox_graphics.h"
 #include "lichii/configuration/configure_system.h"
 #include "lichii/configuration/iidb_artwork_dialog.h"
 #include "lichii/configuration/iidb_key_dialog.h"
@@ -351,6 +352,9 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     system_tab = std::make_unique<ConfigureSystem>(system_, tab_group, *builder, this);
     network_tab = std::make_unique<ConfigureNetwork>(system_, this, true);
     applets_tab = std::make_unique<ConfigureApplets>(system_, tab_group, *builder, this);
+    if (title_id == FileSys::StarFoxGraphics::TitleId) {
+        starfox_graphics_tab = std::make_unique<ConfigureStarFoxGraphics>(this);
+    }
 
     ui->setupUi(this);
 
@@ -380,6 +384,12 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
         }
         ui->tabWidget->addTab(ConfigurationShared::ScrollTab(tab),
                               ConfigurationShared::PageIcon(QString::fromLatin1(icon)), name);
+    }
+    if (starfox_graphics_tab) {
+        // Right after the emulator's graphics tabs.
+        ui->tabWidget->insertTab(6, ConfigurationShared::ScrollTab(starfox_graphics_tab.get()),
+                                 ConfigurationShared::PageIcon(QStringLiteral("wand")),
+                                 tr("Star Fox Graphics"));
     }
 
     setFocusPolicy(Qt::ClickFocus);
@@ -466,6 +476,9 @@ void ConfigurePerGame::ApplyConfiguration() {
     input_tab->ApplyConfiguration();
     network_tab->ApplyConfiguration();
     applets_tab->ApplyConfiguration();
+    if (starfox_graphics_tab) {
+        starfox_graphics_tab->ApplyConfiguration();
+    }
 
     if (Settings::IsDockedMode() && Settings::values.players.GetValue()[0].controller_type ==
                                         Settings::ControllerType::Handheld) {

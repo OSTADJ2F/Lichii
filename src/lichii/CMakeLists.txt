@@ -136,6 +136,8 @@ add_executable(lichii
     configuration/configure_per_game_addons.cpp
     configuration/configure_per_game_addons.h
     configuration/configure_per_game_addons.ui
+    configuration/configure_starfox_graphics.cpp
+    configuration/configure_starfox_graphics.h
     mod_store/mod_store_client.cpp
     mod_store/mod_store_client.h
     mod_store/mod_store_dialog.cpp

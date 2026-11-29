@@ -44,6 +44,7 @@ class ConfigureInputPerGame;
 class ConfigureSystem;
 class ConfigureNetwork;
 class ConfigureApplets;
+class ConfigureStarFoxGraphics;
 
 class QGraphicsScene;
 class QStandardItem;
@@ -148,4 +149,6 @@ private:
     std::unique_ptr<ConfigureSystem> system_tab;
     std::unique_ptr<ConfigureNetwork> network_tab;
     std::unique_ptr<ConfigureApplets> applets_tab;
+    /// Only for Star Fox.
+    std::unique_ptr<ConfigureStarFoxGraphics> starfox_graphics_tab;
 };

@@ -26,6 +26,7 @@
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
+#include "core/file_sys/starfox_graphics.h"
 #include "core/file_sys/vfs/vfs_cached.h"
 #include "core/file_sys/vfs/vfs_layered.h"
 #include "core/file_sys/vfs/vfs_vector.h"
@@ -1817,9 +1818,14 @@ std::vector<Core::Memory::CheatEntry> PatchManager::CreateCheatList(const BuildI
 void PatchManager::ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const {
     const auto load_dir = GetModificationLoadRoot();
     const auto sdmc_load_dir = GetModificationLoadRoot(true);
+    // Star Fox's graphics settings tab: its cvar file goes over every mod.
+    const auto starfox_graphics = title_id == StarFoxGraphics::TitleId &&
+                                          type == ContentRecordType::Program
+                                      ? StarFoxGraphics::MakeRomFSLayer()
+                                      : nullptr;
     if ((type != ContentRecordType::Program && type != ContentRecordType::Data &&
          type != ContentRecordType::HtmlDocument) ||
-        (load_dir == nullptr && sdmc_load_dir == nullptr)) {
+        (load_dir == nullptr && sdmc_load_dir == nullptr && starfox_graphics == nullptr)) {
         return;
     }
 
@@ -1838,8 +1844,13 @@ void PatchManager::ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) co
     std::vector<VirtualDir> layers;
     std::vector<VirtualDir> layers_ext;
     std::vector<std::string> mods;
-    layers.reserve(patch_dirs.size() + 1);
+    layers.reserve(patch_dirs.size() + 2);
     layers_ext.reserve(patch_dirs.size() + 1);
+    if (starfox_graphics != nullptr) {
+        layers.push_back(starfox_graphics);
+        mods.push_back(fmt::format("Star Fox Graphics settings ({})",
+                                   StarFoxGraphics::OverrideFileName));
+    }
     for (const auto& subdir : patch_dirs) {
         if (std::find(disabled.cbegin(), disabled.cend(), subdir->GetName()) != disabled.cend()) {
             continue;
