@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include "common/common_types.h"
@@ -107,6 +109,65 @@ constexpr void CountMemory(RunTally& run, u64 ticks, bool read_back) {
         run.read_back_ticks += ticks;
         ++run.read_backs;
     }
+}
+
+/// Writes of GPU-cached memory are timed 1 in WriteSampleEvery, picked at random, and that one
+/// counts for all of them less what the clock reads themselves take (WriteSampleOverhead16): the
+/// two fenced reads cost about as much as the write, which made Hyrule Warriors: Age of
+/// Imprisonment's main thread ~4-5 ms a frame slower in its fights with the stats on.
+inline constexpr u32 WriteSampleEvery = 16;
+inline thread_local u32 t_write_sample_state{0x9e3779b9u};
+/// What a timed write's ticks overstate by, times WriteSampleEvery, carried while negative so
+/// the totals don't lean on either side.
+inline thread_local s64 t_write_sample_carry{};
+
+/// Whether to time this write (xorshift32, so loops with a period don't lock onto the samples).
+inline bool SampleWrite() {
+    u32 x = t_write_sample_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    t_write_sample_state = x;
+    return (x & (WriteSampleEvery - 1)) == 0;
+}
+
+/// A write that wasn't timed.
+constexpr void CountMemoryCall(RunTally& run) {
+    ++run.memory_calls;
+}
+
+/// A timed write: `ticks` between the two clock reads, `overhead16` what an empty pair measures
+/// times WriteSampleEvery.
+inline void CountSampledWrite(RunTally& run, u64 ticks, u64 overhead16) {
+    t_write_sample_carry += static_cast<s64>(ticks * WriteSampleEvery) - static_cast<s64>(overhead16);
+    u64 counted = 0;
+    if (t_write_sample_carry > 0) {
+        counted = static_cast<u64>(t_write_sample_carry);
+        t_write_sample_carry = 0;
+    }
+    CountMemory(run, counted, false);
+}
+
+/// Guest writes of GPU-cached memory by what the store took (core/memory.cpp WriteToRasterizer):
+/// the page of the core's last tracked write, a page the buffer cache keeps tracking (of them,
+/// command list pages), or one it untracked. Reported with the threads.
+enum WriteKind : size_t {
+    WriteSamePage,
+    WriteTracked,
+    WriteTrackedListPage,
+    WriteUntracked,
+    WriteKinds
+};
+/// One per host core slot (WriteToRasterizer's): a slot has one writer at a time.
+struct alignas(64) WriteSplit {
+    std::array<std::atomic<u64>, WriteKinds> counts{};
+};
+inline constexpr size_t WriteSplitSlots = 8;
+inline std::array<WriteSplit, WriteSplitSlots> g_write_splits{};
+
+inline void CountWrite(size_t slot, WriteKind kind) {
+    auto& count = g_write_splits[(std::min)(slot, WriteSplitSlots - 1)].counts[kind];
+    count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
 inline void BeginRun() {

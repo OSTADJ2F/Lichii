@@ -205,6 +205,16 @@ public:
         return key.state.extended_dynamic_state != 0;
     }
 
+    /// Whether a stage reads constant buffer `index` at byte `offset` or past it.
+    [[nodiscard]] bool ReadsConstantBuffer(u32 index, u32 offset) const noexcept {
+        for (const auto& sizes : uniform_buffer_sizes) {
+            if (index < sizes.size() && sizes[index] > offset) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Switch 2 task/mesh pipeline: drawn with vkCmdDrawMeshTasksEXT.
     [[nodiscard]] bool IsMeshPipeline() const noexcept {
         return stage_infos[0].is_task || stage_infos[0].is_mesh;

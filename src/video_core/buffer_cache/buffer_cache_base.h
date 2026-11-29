@@ -298,7 +298,23 @@ public:
 
     bool OnCPUWrite(DAddr device_addr, u64 size);
 
-    void DownloadMemory(DAddr device_addr, u64 size);
+    /// The outermost caller of a synchronous download on this thread, which the profile's submit
+    /// sites name: such a download waits for the host GPU to finish everything.
+    static inline thread_local std::optional<std::source_location> t_sync_download_site;
+    struct SyncDownloadSite {
+        explicit SyncDownloadSite(std::source_location location) : previous{t_sync_download_site} {
+            if (!t_sync_download_site) {
+                t_sync_download_site = location;
+            }
+        }
+        ~SyncDownloadSite() {
+            t_sync_download_site = previous;
+        }
+        std::optional<std::source_location> previous;
+    };
+    /// `location`: the caller (SyncDownloadSite).
+    void DownloadMemory(DAddr device_addr, u64 size,
+                        std::source_location location = std::source_location::current());
 
     /// DownloadMemory for a guest CPU read: submits the copies without waiting for the host GPU,
     /// for FinishReadDownloads to write to guest memory. Their ranges stay GPU-modified until
@@ -1222,6 +1238,7 @@ private:
         size_t first_extra_copy{};
         /// Recorded right after a GPU write, before any read (RecordEarlyDownloads)
         bool early{};
+        u64 frame{}; ///< frame_tick when it was recorded
     };
     /// Oldest first, and written to guest memory in that order: none lands over newer bytes.
     std::deque<ReadDownload> read_downloads;
@@ -1229,6 +1246,20 @@ private:
     /// Required clean_ranges only: GPU-modified bytes later reads can wait for without recording
     /// another copy. A speculative copy can be discarded, so it never contributes coverage.
     Common::RangeSet<DAddr> read_download_ranges;
+    /// Last-landed reads: the bytes early downloads recorded in each of the last
+    /// MaxLastLandedFrames + 1 frames brought to guest memory, by frame_tick % LastLandedSlots
+    /// (TickFrame empties the slot of the frame it starts). A read an early download in flight
+    /// covers takes guest memory instead of waiting only while every byte of the area any download
+    /// in flight still holds is in them (LandedRecently): GPU work at most MaxLastLandedFrames
+    /// frames old wrote it. frame_tick counts presented frames, so the bound stays where it is
+    /// while none are.
+    static constexpr u64 MaxLastLandedFrames = 2;
+    static constexpr u64 LastLandedSlots = MaxLastLandedFrames + 1;
+    std::array<Common::RangeSet<DAddr>, LastLandedSlots> recent_landed;
+    [[nodiscard]] bool LandedRecently(DAddr device_addr, u64 size) const;
+    /// Last-landed reads: every GPU-modified byte of the area is in recent_landed, so a
+    /// read takes guest memory without a download of its own (GetFlushArea).
+    [[nodiscard]] bool GpuBytesLandedRecently(DAddr device_addr, u64 size) const;
 
     /// EDEN_NX2_READ_CHECK: the bytes early downloads brought to a page's guest memory, and
     /// what guest memory held there as they landed, until newer downloaded bytes or values replace
@@ -1268,9 +1299,13 @@ private:
     struct ReadBackPage {
         DAddr page{};
         u64 last_read{};     ///< read_back_reads at its last read of a write (eviction)
+        u64 read_frame{};    ///< frame_tick at its last read of a write
         u16 reads{};         ///< Writes in a row the guest read, up to EarlyAfterReads
         u16 unread_writes{}; ///< GPU writes since its last read
         bool written{};      ///< A GPU write since its last read
+        bool stopped{};      ///< Its early downloads stopped (unread writes), not read since
+        /// Last-landed reads: frame_tick of its last early download
+        u64 early_frame{~u64{0}};
     };
     /// Reads of a page's writes in a row before its writes get early downloads.
     static constexpr u16 EarlyAfterReads = 2;
@@ -1278,6 +1313,10 @@ private:
     /// keeps them: Ocarina of Time reads each of its read-back pages every 5 to 40 frames, and
     /// several dispatches write it in between.
     static constexpr u16 MaxUnreadWrites = 256;
+    /// ...and only once the guest hasn't read it for this many frames either: Hyrule Warriors:
+    /// Age of Imprisonment's particle dispatches mark a read-back page hundreds of times a frame,
+    /// which stopped its early downloads between reads a frame apart, and the reads flushed.
+    static constexpr u64 MaxUnreadFrames = 60;
     /// Learned pages; the one read longest ago makes room. Ocarina of Time reads back ~220 pages
     /// over a few seconds.
     static constexpr size_t MaxReadBackPages = 512;

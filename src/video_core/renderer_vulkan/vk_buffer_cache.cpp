@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <span>
@@ -381,6 +382,8 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
       guest_descriptor_queue{&guest_descriptor_queue_}, arena{device_, scheduler_},
       quad_index_pass(device, scheduler, descriptor_pool, staging_pool,
                       compute_pass_descriptor_queue),
+      quad_indirect_pass(device, scheduler, descriptor_pool, staging_pool,
+                         compute_pass_descriptor_queue),
       multi_range_buffers(device_) {
     const VkDriverIdKHR driver_id = device.GetDriverID();
     const bool enable_vertex_repack = VertexRepackEnabled();
@@ -588,11 +591,11 @@ void BufferCacheRuntime::Finish() {
     scheduler.Finish();
 }
 
-void BufferCacheRuntime::FinishForHostRead() {
+void BufferCacheRuntime::FinishForHostRead(std::source_location location) {
     const BufferArena::ImmediateScope immediate{arena};
-    arena.OutsideRenderPass();
+    arena.OutsideRenderPass(location);
     arena.CopyBarrier(BufferArena::Barrier::HostRead);
-    scheduler.Finish();
+    scheduler.Finish({}, {}, location);
 }
 
 u64 BufferCacheRuntime::SubmitForHostRead() {
@@ -647,12 +650,38 @@ bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
         std::ranges::all_of(copies, [&](const VideoCommon::BufferCopy& copy) {
             return !buffer.IsRegionUsed(copy.dst_offset, copy.size);
         });
+    if (!can_use_upload_cmdbuf && VideoCommon::Nx2Profile::Enabled()) {
+        // Uploads that end the render pass, by whether the buffer's last use is in the
+        // recording submission or only in earlier ones (whose usage the tracker keeps until the
+        // host GPU has run them, TickFrame).
+        static std::atomic<u64> in_open{}, in_earlier{}, window_start{};
+        // With the buffer arena, usage holds arena stamps: a stamp not mapped yet is in the
+        // recording batch.
+        const std::optional<u64> used_tick = arena.TickOf(buffer.LastUsageTick());
+        (!used_tick || *used_tick >= scheduler.CurrentTick() ? in_open : in_earlier)
+            .fetch_add(1, std::memory_order_relaxed);
+        const u64 now = static_cast<u64>(
+            std::chrono::steady_clock::now().time_since_epoch() / std::chrono::milliseconds{1});
+        u64 start = window_start.load(std::memory_order_relaxed);
+        if (start == 0) {
+            window_start.compare_exchange_strong(start, now, std::memory_order_relaxed);
+        } else if (now - start >= 10'000 &&
+                   window_start.compare_exchange_strong(start, now, std::memory_order_relaxed)) {
+            const double seconds = static_cast<double>(now - start) / 1000.0;
+            LOG_INFO(Render_Vulkan,
+                     "Uploads kept in order per second: {:.0f} into a buffer used in the "
+                     "recording submission, {:.0f} into one last used only in earlier ones",
+                     static_cast<double>(in_open.exchange(0, std::memory_order_relaxed)) / seconds,
+                     static_cast<double>(in_earlier.exchange(0, std::memory_order_relaxed)) /
+                         seconds);
+        }
+    }
     return can_use_upload_cmdbuf;
 }
 
 void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                                    bool can_reorder_upload) {
+                                    bool can_reorder_upload, std::source_location location) {
     if (dst_buffer == VK_NULL_HANDLE || src_buffer == VK_NULL_HANDLE) {
         return;
     }
@@ -665,7 +694,7 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
         arena.Copy(src_buffer, dst_buffer, span, BufferArena::CopyMode::UploadBuffer, false);
         return;
     }
-    arena.OutsideRenderPass();
+    arena.OutsideRenderPass(location);
     // Only in-order stream uploads share barriers. Dedicated staging buffers retain their normal
     // recording path and tick-based reuse.
     const bool batched = barrier && stream && !vk_copies.empty();
@@ -673,13 +702,13 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                batched ? BufferArena::CopyMode::Batched : BufferArena::CopyMode::Plain, barrier);
 }
 
-void BufferCacheRuntime::PreCopyBarrier() {
-    arena.OutsideRenderPass();
+void BufferCacheRuntime::PreCopyBarrier(std::source_location location) {
+    arena.OutsideRenderPass(location);
     arena.CopyBarrier(BufferArena::Barrier::PreCopy);
 }
 
-void BufferCacheRuntime::PostCopyBarrier() {
-    arena.OutsideRenderPass();
+void BufferCacheRuntime::PostCopyBarrier(std::source_location location) {
+    arena.OutsideRenderPass(location);
     arena.CopyBarrier(BufferArena::Barrier::PostCopy);
 }
 
@@ -774,6 +803,12 @@ void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 fir
         quad_strip_index_buffer->UpdateBuffer(first + count);
         quad_strip_index_buffer->BindBuffer(first);
     }
+}
+
+void BufferCacheRuntime::PrepareQuadsIndirect(VkBuffer command, u32 offset) {
+    BindQuadIndexBuffer(PrimitiveTopology::Quads, 0, QuadIndirectMaxVertices);
+    const BufferArena::ImmediateScope immediate{arena};
+    quads_indirect = quad_indirect_pass.Assemble(command, offset, QuadIndirectMaxVertices);
 }
 
 void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride) {

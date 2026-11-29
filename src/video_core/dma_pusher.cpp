@@ -39,6 +39,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_cmdpage_diag.h"
+#include "video_core/nx2_draw_indirect_macro.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
 #include "video_core/nx2_list_macro_trace.h"
@@ -1383,6 +1384,10 @@ bool DmaPusher::TakeGpuWrittenListWords(const CommandListHeader& header) {
         return false;
     }
     const u32 count = static_cast<u32>(header.size);
+    if (subchannels[dma_state.subchannel] != nullptr &&
+        subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
+        return TakeDrawIndirectWords(count);
+    }
     // All of a macro call's parameters, from its first: its header ended the entry before.
     if (count == 0 || count > Nx2ListIndirect::SlotWords || dma_state.method_count != count ||
         dma_state.method < MacroRegistersStart || (dma_state.method & 1) != 0 ||
@@ -1447,6 +1452,42 @@ bool DmaPusher::TakeGpuWrittenListWords(const CommandListHeader& header) {
     command_headers.resize_destructive(count);
     for (u32 k = 0; k < count; ++k) {
         command_headers[k].argument = Nx2ListIndirect::Placeholder(*slot, k);
+    }
+    return true;
+}
+
+bool DmaPusher::TakeDrawIndirectWords(u32 count) {
+    // Hyrule Warriors: Age of Imprisonment's particles: a compute dispatch writes the indirect
+    // command of a DrawArraysIndirect call, the rest of whose parameters this list is. The back
+    // draws from the list's memory on the host GPU (Nx2DrawIndirect, Maxwell3D::
+    // FrontTakeDrawIndirectWords) instead of the front waiting for the words to come back.
+    using Kept = Nx2ListIndirect::Stats::Kept;
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (count != Nx2DrawIndirect::CommandWords || dma_state.method_count != count ||
+        dma_state.method < MacroRegistersStart) {
+        Nx2ListIndirect::Stats::NoteKept(Kept::NotCall);
+        return false;
+    }
+    // The back must find the command where the front found it: no map change still queued, and
+    // the words contiguous in device memory.
+    const u64 bytes = u64{count} * sizeof(u32);
+    const auto device = memory_manager.GpuToCpuAddress(dma_state.dma_get);
+    const auto last = memory_manager.GpuToCpuAddress(dma_state.dma_get + bytes - 1);
+    if (!split.Ran(split.LastMappingChange()) || !device || !last ||
+        *last != *device + bytes - 1) {
+        Nx2ListIndirect::Stats::NoteKept(Kept::Placement);
+        return false;
+    }
+    auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannels[dma_state.subchannel]);
+    if (!maxwell3d->FrontTakeDrawIndirectWords(system, split, dma_state.method, count,
+                                               dma_state.dma_get)) {
+        Nx2ListIndirect::Stats::NoteKept(Kept::Refused);
+        return false;
+    }
+    Nx2ListIndirect::Stats::NoteTaken(dma_state.method, count);
+    command_headers.resize_destructive(count);
+    for (u32 k = 0; k < count; ++k) {
+        command_headers[k].argument = 0; // Never read: the call draws from the list's memory
     }
     return true;
 }

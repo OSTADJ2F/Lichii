@@ -220,6 +220,7 @@ void BufferCache<P>::TickFrame() {
         RunGarbageCollector(total_used_memory >= critical_memory);
     }
     ++frame_tick;
+    recent_landed[frame_tick % LastLandedSlots].Clear();
     VideoCommon::GpuSplit::Get().CheckBufferFree();
     delayed_destruction_ring.Tick();
 
@@ -408,6 +409,18 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
     };
     area->preemtive = !IsRegionGpuModified(device_addr_start_aligned,
                                            device_addr_end_aligned - device_addr_start_aligned);
+    // What the read's first page was before this read, for a read that flushes (the profile).
+    const VideoCore::AsyncReadback::AsyncReason async_reason = [&] {
+        using Reason = VideoCore::AsyncReadback::AsyncReason;
+        const auto it = std::ranges::lower_bound(read_back_pages, device_addr_start_aligned, {},
+                                                 &ReadBackPage::page);
+        if (it == read_back_pages.end() || it->page != device_addr_start_aligned) {
+            return Reason::Unlearned;
+        }
+        return it->stopped                    ? Reason::Stopped
+               : it->reads < EarlyAfterReads ? Reason::Learning
+                                              : Reason::Uncovered;
+    }();
     NoteReadBack(device_addr_start_aligned, device_addr_end_aligned, !area->preemtive);
     // EDEN_NX2_READ_CHECK: a read an early download serves takes a flush, which compares
     // what it finds with the GPU's bytes now.
@@ -433,6 +446,18 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
             return area;
         }
     }
+    // Last-landed reads: bytes GPU work at most MaxLastLandedFrames frames old brought
+    // to guest memory serve the read as an early download in flight would (FinishReadDownloads):
+    // the page's next early download brings newer ones.
+    if (!area->preemtive && !check_early && VideoCore::AsyncReadback::ReadLastLanded() &&
+        GpuBytesLandedRecently(device_addr_start_aligned,
+                               device_addr_end_aligned - device_addr_start_aligned)) {
+        read_trapped_ranges.Subtract(device_addr_start_aligned,
+                                     device_addr_end_aligned - device_addr_start_aligned);
+        VideoCore::AsyncReadback::CountLandedRecently();
+        area->in_flight = true;
+        return area;
+    }
     if (check_early) {
         area->preemtive = false;
     }
@@ -440,6 +465,7 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
     // instead keep read traps and flush on demand.
     const bool preflush = !Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
     if (!area->preemtive) {
+        VideoCore::AsyncReadback::CountAsyncReason(async_reason);
         if (Nx2DownloadTrace::g_enabled) [[unlikely]] {
             Nx2DownloadTrace::Marked(device_addr_start_aligned,
                                      device_addr_end_aligned - device_addr_start_aligned, preflush);
@@ -467,7 +493,8 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
 }
 
 template <class P>
-void BufferCache<P>::DownloadMemory(DAddr device_addr, u64 size) {
+void BufferCache<P>::DownloadMemory(DAddr device_addr, u64 size, std::source_location location) {
+    const SyncDownloadSite site_scope{location};
     if constexpr (USE_MEMORY_MAPS) {
         if (download_cpu_read_ranges) {
             download_cpu_read_ranges = false;
@@ -575,9 +602,19 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
                 }
             }
         };
+        const auto finish_for_host_read = [&] {
+            if constexpr (requires(std::source_location location) {
+                              runtime.FinishForHostRead(location);
+                          }) {
+                runtime.FinishForHostRead(
+                    t_sync_download_site.value_or(std::source_location::current()));
+            } else if constexpr (requires { runtime.FinishForHostRead(); }) {
+                runtime.FinishForHostRead();
+            }
+        };
         if (staged.empty()) {
             if constexpr (has_mapped) {
-                runtime.FinishForHostRead();
+                finish_for_host_read();
             }
             land(nullptr);
         } else {
@@ -589,7 +626,7 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
                 runtime.CopyBuffer(staging.buffer, buffer, std::span{&download.copy, 1}, true);
             }
             if constexpr (has_mapped) {
-                runtime.FinishForHostRead();
+                finish_for_host_read();
             } else {
                 runtime.Finish();
             }
@@ -679,6 +716,7 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
         boost::container::small_vector<Copy, 16> copies;
         ReadDownload download;
         download.early = early;
+        download.frame = frame_tick;
         u64 total_size_bytes = 0;
         const auto add_copy = [&](BufferId buffer_id, DAddr buffer_addr, DAddr begin, DAddr end,
                                   bool speculative) {
@@ -863,19 +901,23 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
         }
         if (!copies.empty()) {
             auto staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
+            // One barrier pair around them all, as for list pages (Nx2CopyListPages): each copy
+            // reads guest buffers and writes its own part of the staging.
+            runtime.PreCopyBarrier();
             for (Copy& entry : copies) {
                 Buffer& buffer = slot_buffers[entry.buffer_id];
                 entry.copy.dst_offset += staging.offset;
                 buffer.MarkUsage(entry.copy.src_offset, entry.copy.size);
                 // Mapped buffers too: the GPU thread's later work may write them before the copy
                 // is read.
-                runtime.CopyBuffer(staging.buffer, buffer, std::span{&entry.copy, 1}, true);
+                runtime.CopyBuffer(staging.buffer, buffer, std::span{&entry.copy, 1}, false);
                 download.copies.push_back(BufferCopy{
                     .src_offset = buffer.CpuAddr() + entry.copy.src_offset,
                     .dst_offset = entry.copy.dst_offset,
                     .size = entry.copy.size,
                 });
             }
+            runtime.PostCopyBarrier();
             download.staging = staging;
         }
         if (check && !check_copies.empty()) {
@@ -923,15 +965,31 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         std::unique_lock lock{mutex};
         // The newest one over the range: those before it are written first.
         std::optional<u64> tick;
+        bool early = false;
         for (const ReadDownload& download : read_downloads) {
             // EDEN_NX2_READ_CHECK: a check alone is waited for too, as its read's download.
             if (download.write_ranges.Intersects(device_addr, size) ||
                 (download.check && download.check->own.Intersects(device_addr, size))) {
                 tick = download.tick;
+                early = download.early && !download.check;
             }
         }
         if (!tick) {
             return std::nullopt;
+        }
+        // Last-landed reads: the guest's read takes what the early downloads
+        // the host GPU already ran brought, and the newest lands once it has run too.
+        // Only bytes GPU work at most MaxLastLandedFrames frames old wrote (the host GPU can run
+        // 2-3 frames behind): bytes no early download brought lately wait, a page's first reads
+        // among them.
+        if (early && VideoCore::AsyncReadback::t_reading &&
+            VideoCore::AsyncReadback::ReadLastLanded() && !runtime.IsFreeNow(*tick)) {
+            WriteCompletedReadDownloads();
+            if (LandedRecently(device_addr, size)) {
+                VideoCore::AsyncReadback::CountLastLanded();
+                return 0;
+            }
+            VideoCore::AsyncReadback::CountLastLandedTooOld();
         }
         u64 waited = 0;
         if (!runtime.IsFree(*tick)) {
@@ -948,6 +1006,40 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         return waited;
     }
     return std::nullopt;
+}
+
+template <class P>
+bool BufferCache<P>::GpuBytesLandedRecently(DAddr device_addr, u64 size) const {
+    Common::RangeSet<DAddr> owed;
+    gpu_modified_ranges.ForEachInRange(device_addr, size, [&](DAddr start, DAddr end) {
+        owed.Add(start, end - start);
+    });
+    if (owed.Empty()) {
+        return false;
+    }
+    for (const Common::RangeSet<DAddr>& landed : recent_landed) {
+        landed.ForEachInRange(device_addr, size, [&](DAddr start, DAddr end) {
+            owed.Subtract(start, end - start);
+        });
+    }
+    return owed.Empty();
+}
+
+template <class P>
+bool BufferCache<P>::LandedRecently(DAddr device_addr, u64 size) const {
+    // Every byte of the area a download in flight still holds, early or not.
+    Common::RangeSet<DAddr> owed;
+    for (const ReadDownload& download : read_downloads) {
+        download.write_ranges.ForEachInRange(device_addr, size, [&](DAddr start, DAddr end) {
+            owed.Add(start, end - start);
+        });
+    }
+    for (const Common::RangeSet<DAddr>& landed : recent_landed) {
+        landed.ForEachInRange(device_addr, size, [&](DAddr start, DAddr end) {
+            owed.Subtract(start, end - start);
+        });
+    }
+    return owed.Empty();
 }
 
 template <class P>
@@ -1040,8 +1132,10 @@ void BufferCache<P>::NoteReadBack(DAddr begin, DAddr end, bool gpu_modified) {
             }
             it->written = false;
             it->unread_writes = 0;
+            it->stopped = false;
             it->reads = (std::min)(static_cast<u16>(it->reads + 1), EarlyAfterReads);
             it->last_read = ++read_back_reads;
+            it->read_frame = frame_tick;
         }
     }
 }
@@ -1087,12 +1181,23 @@ void BufferCache<P>::NoteReadBackWrite(DAddr device_addr, u64 size) {
             it->written = true;
             if (it->unread_writes < MaxUnreadWrites) {
                 ++it->unread_writes;
-            } else {
+            } else if (frame_tick - it->read_frame >= MaxUnreadFrames) {
                 // The guest no longer reads it after its writes.
+                it->stopped = it->stopped || it->reads >= EarlyAfterReads;
                 it->reads = 0;
             }
             if (it->reads >= EarlyAfterReads &&
                 std::ranges::find(early_pages, it->page) == early_pages.end()) {
+                // With reads taking bytes up to MaxLastLandedFrames old, one early download a
+                // frame is enough: Hyrule Warriors: Age of Imprisonment's particle dispatches
+                // mark a read-back page hundreds of times a frame, whose downloads ran into
+                // EarlyBytesPerFrame and left the frame's later reads to flush.
+                if (VideoCore::AsyncReadback::ReadLastLanded()) {
+                    if (it->early_frame == frame_tick) {
+                        continue;
+                    }
+                    it->early_frame = frame_tick;
+                }
                 early_pages.push_back(it->page);
             }
         }
@@ -1113,6 +1218,7 @@ void BufferCache<P>::RecordEarlyDownloads() {
         // Bounded: past it, the reads of these pages flush on demand.
         if (pending_early_downloads >= MaxPendingEarlyDownloads ||
             early_bytes_this_frame >= EarlyBytesPerFrame) {
+            VideoCore::AsyncReadback::CountEarlyCapped(pages.size());
             return;
         }
         RecordReadDownload(pages, pages, true);
@@ -1289,6 +1395,16 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
                         WriteDownloadedMemory(cpu_written, start, data + (start - copy_addr),
                                               end - start);
                     });
+            }
+            // Last-landed reads: the bytes it brought, by the frame its GPU work was in.
+            if (download.early && VideoCore::AsyncReadback::ReadLastLanded() &&
+                frame_tick - download.frame <= MaxLastLandedFrames) {
+                Common::RangeSet<DAddr>& landed = recent_landed[download.frame % LastLandedSlots];
+                for (const BufferCopy& copy : download.copies) {
+                    if (copy.size != 0) {
+                        landed.Add(static_cast<DAddr>(copy.src_offset), copy.size);
+                    }
+                }
             }
             // EDEN_NX2_READ_CHECK: what early downloads brought, for the reads they serve.
             if (download.early && ReadChecks()) {
@@ -1822,8 +1938,18 @@ void BufferCache<P>::BindHostGeometryBuffers(bool is_indexed) {
         BindHostIndexBuffer();
     } else if constexpr (!HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT) {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
-        if (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
-            draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip) {
+        if (current_draw_indirect && !current_draw_indirect->is_byte_count &&
+            !current_draw_indirect->include_count &&
+            draw_state.topology == Maxwell::PrimitiveTopology::Quads) {
+            // The vertex range is in the command: indexed over the quad index buffer, from an
+            // indexed command made of it on the host GPU (Nx2DrawIndirect).
+            if constexpr (!IS_OPENGL) {
+                BindHostDrawIndirectBuffers();
+                const auto [buffer, offset] = GetDrawIndirectBuffer();
+                runtime.PrepareQuadsIndirect(buffer->Handle(), offset);
+            }
+        } else if (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
+                   draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip) {
             runtime.BindQuadIndexBuffer(draw_state.topology, draw_state.vertex_buffer.first,
                                         draw_state.vertex_buffer.count);
         }
@@ -3605,6 +3731,12 @@ bool BufferCache<P>::Nx2CopyListPages(u64 tick) {
         }
         std::ranges::sort(nx2_list_copy_requests, {}, &std::pair<BufferId, DAddr>::second);
         constexpr DAddr page_size = DAddr{1} << Tegra::Nx2WrittenPageBits;
+        // One barrier pair around all of a dispatch's page copies, not one per page: Hyrule
+        // Warriors: Age of Imprisonment's fights copied ~3,000 pages a frame, about 12 behind
+        // each particle dispatch, and the ~6,000 barriers kept the host GPU ~7 ms a frame busier.
+        // The copies read the dispatch's writes and write staging no other copy here writes (one
+        // per page), and the pre-copy barrier also orders them after an earlier copy into a
+        // reused open-tick staging.
         bool recorded = false;
         for (size_t i = 0; i < nx2_list_copy_requests.size(); ++i) {
             const auto [buffer_id, page] = nx2_list_copy_requests[i];
@@ -3640,7 +3772,10 @@ bool BufferCache<P>::Nx2CopyListPages(u64 tick) {
                 .size = end - begin,
             };
             buffer.MarkUsage(copy.src_offset, copy.size);
-            runtime.CopyBuffer(staging.buffer, buffer, std::span{&copy, 1}, true);
+            if (!recorded) {
+                runtime.PreCopyBarrier();
+            }
+            runtime.CopyBuffer(staging.buffer, buffer, std::span{&copy, 1}, false);
             recorded = true;
             std::scoped_lock lock{nx2_list_mutex};
             Nx2ListPage& entry = nx2_list_pages[page];
@@ -3652,6 +3787,9 @@ bool BufferCache<P>::Nx2CopyListPages(u64 tick) {
             entry.copy_tick = tick;
             entry.copy_begin = static_cast<u32>(begin - page);
             entry.copy_end = static_cast<u32>(end - page);
+        }
+        if (recorded) {
+            runtime.PostCopyBarrier();
         }
         nx2_list_copy_requests.clear();
         std::erase_if(nx2_retired_list_copies, [this](auto& retired) {
@@ -3745,6 +3883,7 @@ void BufferCache<P>::Nx2NoteListSynced(DAddr page) {
 
 template <class P>
 void BufferCache<P>::Nx2FlushListPages(std::span<const DAddr> pages) {
+    const SyncDownloadSite site_scope{std::source_location::current()};
     constexpr u64 page_size = u64{1} << Tegra::Nx2WrittenPageBits;
     boost::container::small_vector<std::pair<DAddr, u64>, 16> ranges;
     for (const DAddr page : pages) {

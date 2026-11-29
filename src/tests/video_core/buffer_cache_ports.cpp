@@ -110,7 +110,8 @@ struct Runtime {
     }
     void FreeDeferredStagingBuffer(Staging&) {}
     void CopyBuffer(Buffer* dst, Buffer& src, std::span<const VideoCommon::BufferCopy> copies,
-                    bool) {
+                    bool barrier) {
+        copies_with_barriers += barrier ? copies.size() : 0;
         for (const auto& copy : copies) {
             REQUIRE(copy.src_offset + copy.size <= src.bytes.size());
             REQUIRE(copy.dst_offset + copy.size <= dst->bytes.size());
@@ -190,8 +191,12 @@ struct Runtime {
         ++host_read_barriers;
         Finish();
     }
-    void PreCopyBarrier() {}
-    void PostCopyBarrier() {}
+    void PreCopyBarrier() {
+        ++pre_copy_barriers;
+    }
+    void PostCopyBarrier() {
+        ++post_copy_barriers;
+    }
     void BindUniformBuffer(Buffer&, u32, u32) {}
     std::span<u8> BindMappedUniformBuffer(size_t, u32, u32 size) {
         stream.resize(size);
@@ -201,6 +206,7 @@ struct Runtime {
     u32 alignment{256};
     u32 allocations{}, downloads{}, uploads{}, finishes{}, waits{};
     u32 host_read_barriers{}, host_read_waits{}, queued_host_reads{};
+    u32 pre_copy_barriers{}, post_copy_barriers{}, copies_with_barriers{};
     u64 upload_bytes{}, waited_tick{};
     u64 submitted_tick{}, completed_tick{};
     std::vector<std::unique_ptr<Buffer>> stagings;
@@ -494,6 +500,13 @@ struct BufferCacheTestAccess {
     static void MarkWritten(C& cache, BufferId id, DAddr address, u32 size) {
         cache.MarkWrittenBuffer(id, address, size);
     }
+    /// Frames pass without the rest of TickFrame.
+    static void AdvanceFrames(Cache& cache, u64 frames) {
+        for (u64 i = 0; i < frames; ++i) {
+            ++cache.frame_tick;
+            cache.recent_landed[cache.frame_tick % Cache::LastLandedSlots].Clear();
+        }
+    }
     static size_t ReadDownloads(Cache& cache) {
         return cache.read_downloads.size();
     }
@@ -502,6 +515,9 @@ struct BufferCacheTestAccess {
             return download.speculative_clean_ranges &&
                    download.speculative_clean_ranges->Intersects(addr, 1);
         });
+    }
+    static u64 MaxUnreadFrames() {
+        return Cache::MaxUnreadFrames;
     }
     static u32 MaxUnreadWrites() {
         return Cache::MaxUnreadWrites;
@@ -564,6 +580,16 @@ struct ReadCheckScope {
         VideoCore::AsyncReadback::g_read_check_every = previous;
     }
     u64 previous;
+};
+
+/// Last-landed reads for a test, restored after it.
+struct ReadLastLandedScope {
+    ReadLastLandedScope()
+        : previous{VideoCore::AsyncReadback::g_read_last_landed.exchange(true)} {}
+    ~ReadLastLandedScope() {
+        VideoCore::AsyncReadback::g_read_last_landed = previous;
+    }
+    bool previous;
 };
 
 template <class R, class C>
@@ -2090,7 +2116,9 @@ TEST_CASE("Early downloads keep CPU writes, and stop for pages no longer read", 
     REQUIRE(f.bytes[0x10020] == 0xee);
     REQUIRE(f.bytes[0x1002f] == 0xee);
     REQUIRE(f.bytes[0x10030] == 3);
-    // Not read any more: MaxUnreadWrites more writes get early downloads, then none.
+    // Not read any more for MaxUnreadFrames: MaxUnreadWrites more writes get early downloads,
+    // then none.
+    Access::AdvanceFrames(*f.cache, Access::MaxUnreadFrames());
     const u32 queued = f.runtime.queued_host_reads;
     const u32 writes = Access::MaxUnreadWrites() + 4;
     for (u32 write = 0; write < writes; ++write) {
@@ -2103,6 +2131,38 @@ TEST_CASE("Early downloads keep CPU writes, and stop for pages no longer read", 
     REQUIRE(f.bytes[0x10010] == static_cast<u8>(4 + writes - 1));
     REQUIRE(Access::ReadDownloads(*f.cache) == 0);
     REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
+}
+
+TEST_CASE("Early downloads go on for a page read every frame, however often it is written",
+          "[buffer_ports]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x100, frame);
+        ReadWord(f, 0x20010);
+    }
+    // More writes a frame than MaxUnreadWrites, each frame's last read: every write keeps its
+    // early download, and no read flushes.
+    const u32 writes = Access::MaxUnreadWrites() + 44;
+    for (u32 frame = 0; frame < 3; ++frame) {
+        Access::AdvanceFrames(*f.cache, 1);
+        const u32 queued = f.runtime.queued_host_reads;
+        for (u32 write = 0; write < writes; ++write) {
+            WriteByDispatch(f, id, 0x20000, 0x100, static_cast<u8>(frame * 7 + write));
+            f.runtime.Complete(f.runtime.submitted_tick);
+        }
+        REQUIRE(f.runtime.queued_host_reads - queued == writes);
+        REQUIRE(ReadWord(f, 0x20010).preemtive);
+        REQUIRE(f.bytes[0x10010] == static_cast<u8>(frame * 7 + writes - 1));
+    }
+}
+
+TEST_CASE("Hyrule Warriors: Age of Imprisonment's reads take the last landed bytes",
+          "[buffer_ports]") {
+    using VideoCore::AsyncReadback::ReadsLastLanded;
+    STATIC_REQUIRE(ReadsLastLanded(Settings::HyruleWarriorsProgramId));
+    STATIC_REQUIRE_FALSE(ReadsLastLanded(Settings::MarioKartWorldProgramId));
 }
 
 TEST_CASE("GPU writes to guest memory land the early downloads under them first",
@@ -2912,6 +2972,7 @@ TEST_CASE("EDEN_NX2_READ_CHECK values select how many read downloads are checked
     REQUIRE(ParseReadCheck("16") == 16);
 }
 
+
 TEST_CASE("EDEN_NX2_READ_CHECK=1 compares every read download", "[buffer_ports]") {
     Fixture f;
     const ReadCheckScope check{1};
@@ -2958,6 +3019,186 @@ u64 MismatchedBy(Fixture& f, VideoCore::AsyncReadback::Landing landing) {
     return Access::ReadChecks(*f.cache).mismatched_by_landing[static_cast<size_t>(landing)];
 }
 } // namespace
+
+TEST_CASE("Last-landed reads: a read of an early download in flight doesn't wait",
+          "[buffer_ports]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const ReadLastLandedScope last_landed;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x100, frame);
+        const ReadingThreadScope reading;
+        ReadWord(f, 0x20010);
+    }
+    // Those reads recorded their own downloads and waited for them.
+    REQUIRE(f.runtime.host_read_waits == 2);
+    REQUIRE(f.bytes[0x10010] == 2);
+    WriteByDispatch(f, id, 0x20000, 0x100, 3);
+    const u64 third = f.runtime.submitted_tick;
+    // One early download a page a frame.
+    Access::AdvanceFrames(*f.cache, 1);
+    WriteByDispatch(f, id, 0x20000, 0x100, 4);
+    REQUIRE(f.runtime.queued_host_reads == 2);
+    // The host GPU ran the first early download only: the read takes its bytes.
+    f.runtime.Complete(third);
+    {
+        const ReadingThreadScope reading;
+        REQUIRE(ReadWord(f, 0x20010).in_flight);
+    }
+    REQUIRE(f.runtime.host_read_waits == 2);
+    REQUIRE(f.bytes[0x10010] == 3);
+    REQUIRE(f.cache->IsRegionGpuModified(0x20000, 0x100));
+    // The newest lands once the host GPU has run it.
+    f.runtime.Complete(f.runtime.submitted_tick);
+    f.cache->NoteWorkRecorded(true);
+    REQUIRE(f.bytes[0x10010] == 4);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE_FALSE(f.cache->IsRegionGpuModified(0x20000, 0x100));
+}
+
+TEST_CASE("Last-landed reads waits when nothing landed on the page lately",
+          "[buffer_ports]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const ReadLastLandedScope last_landed;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x100, frame);
+        const ReadingThreadScope reading;
+        ReadWord(f, 0x20010);
+    }
+    REQUIRE(f.runtime.host_read_waits == 2);
+    // The first early download lands, then the guest runs on for more frames than the bound.
+    WriteByDispatch(f, id, 0x20000, 0x100, 3);
+    const u64 third = f.runtime.submitted_tick;
+    f.runtime.Complete(third);
+    f.cache->NoteWorkRecorded(true);
+    REQUIRE(f.bytes[0x10010] == 3);
+    Access::AdvanceFrames(*f.cache, 3);
+    WriteByDispatch(f, id, 0x20000, 0x100, 4);
+    {
+        const ReadingThreadScope reading;
+        REQUIRE(ReadWord(f, 0x20010).in_flight);
+    }
+    // Bytes three frames old are too old: the read waited for the newest.
+    REQUIRE(f.runtime.host_read_waits == 3);
+    REQUIRE(f.bytes[0x10010] == 4);
+
+    // Fresh ones are taken without waiting.
+    Access::AdvanceFrames(*f.cache, 1);
+    WriteByDispatch(f, id, 0x20000, 0x100, 5);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    f.cache->NoteWorkRecorded(true);
+    Access::AdvanceFrames(*f.cache, 1);
+    WriteByDispatch(f, id, 0x20000, 0x100, 6);
+    {
+        const ReadingThreadScope reading;
+        REQUIRE(ReadWord(f, 0x20010).in_flight);
+    }
+    REQUIRE(f.runtime.host_read_waits == 3);
+    REQUIRE(f.bytes[0x10010] == 5);
+}
+
+TEST_CASE("Last-landed reads waits for bytes of the page that never landed",
+          "[buffer_ports]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const ReadLastLandedScope last_landed;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x100, frame);
+        const ReadingThreadScope reading;
+        ReadWord(f, 0x20010);
+    }
+    WriteByDispatch(f, id, 0x20000, 0x100, 3);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    f.cache->NoteWorkRecorded(true);
+    REQUIRE(f.bytes[0x10010] == 3);
+    // Other bytes of the same page, which no early download brought yet: the read waits.
+    Access::AdvanceFrames(*f.cache, 1);
+    WriteByDispatch(f, id, 0x20800, 0x100, 7);
+    {
+        const ReadingThreadScope reading;
+        REQUIRE(ReadWord(f, 0x20810).in_flight);
+    }
+    REQUIRE(f.runtime.host_read_waits == 3);
+    REQUIRE(f.bytes[0x10810] == 7);
+}
+
+TEST_CASE("Last-landed reads: a read-back page gets one early download a frame",
+          "[buffer_ports]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const ReadLastLandedScope last_landed;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x100, frame);
+        const ReadingThreadScope reading;
+        ReadWord(f, 0x20010);
+    }
+    for (u8 write = 3; write <= 5; ++write) {
+        WriteByDispatch(f, id, 0x20000, 0x100, write);
+    }
+    REQUIRE(f.runtime.queued_host_reads == 1);
+    Access::AdvanceFrames(*f.cache, 1);
+    WriteByDispatch(f, id, 0x20000, 0x100, 6);
+    REQUIRE(f.runtime.queued_host_reads == 2);
+}
+
+TEST_CASE("Last-landed reads: a read of bytes that landed lately needs no download",
+          "[buffer_ports]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const ReadLastLandedScope last_landed;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x100, frame);
+        const ReadingThreadScope reading;
+        ReadWord(f, 0x20010);
+    }
+    REQUIRE(f.runtime.host_read_waits == 2);
+    WriteByDispatch(f, id, 0x20000, 0x100, 3);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    f.cache->NoteWorkRecorded(true);
+    REQUIRE(f.bytes[0x10010] == 3);
+    // The frame's later write gets no early download, and the read takes the landed bytes.
+    WriteByDispatch(f, id, 0x20000, 0x100, 4);
+    const u32 barriers = f.runtime.host_read_barriers;
+    {
+        const ReadingThreadScope reading;
+        REQUIRE(ReadWord(f, 0x20010).in_flight);
+    }
+    REQUIRE(f.runtime.host_read_waits == 2);
+    REQUIRE(f.runtime.host_read_barriers == barriers);
+    REQUIRE(f.runtime.queued_host_reads == 1);
+    REQUIRE(f.bytes[0x10010] == 3);
+    REQUIRE(f.cache->IsRegionGpuModified(0x20000, 0x100));
+    // The next frame's early download brings the newer bytes.
+    Access::AdvanceFrames(*f.cache, 1);
+    WriteByDispatch(f, id, 0x20000, 0x100, 5);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    f.cache->NoteWorkRecorded(true);
+    REQUIRE(f.bytes[0x10010] == 5);
+    REQUIRE_FALSE(f.cache->IsRegionGpuModified(0x20000, 0x100));
+}
+
+TEST_CASE("Last-landed reads leaves writes from the GPU's side waiting",
+          "[buffer_ports]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    const ReadLastLandedScope last_landed;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, id, 0x20000, 0x100, frame);
+        ReadWord(f, 0x20010);
+    }
+    WriteByDispatch(f, id, 0x20000, 0x100, 3);
+    // Not a guest read (t_reading unset): it waits for the download as before.
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    REQUIRE(f.runtime.host_read_waits == 3);
+    REQUIRE(f.bytes[0x10010] == 3);
+}
 
 TEST_CASE("The read check names who wrote a differing download to guest memory",
           "[buffer_ports]") {
@@ -3190,6 +3431,27 @@ struct ListPageFixture : KeepFixture {
     const Nx2TitleScope nx2_title;
 };
 } // namespace
+
+TEST_CASE("A dispatch's command list page copies share one barrier pair", "[buffer_ports]") {
+    ListPageFixture f;
+    Tegra::Nx2MarkCommandListPage(ListPageFixture::Page + 0x1000);
+    Tegra::Nx2MarkCommandListPage(ListPageFixture::Page + 0x2000);
+    f.Dispatch(ListPageFixture::Page, 0x3000, 5);
+    REQUIRE(f.runtime.pre_copy_barriers == 1);
+    REQUIRE(f.runtime.post_copy_barriers == 1);
+    REQUIRE(f.runtime.copies_with_barriers == 0);
+    for (DAddr page = ListPageFixture::Page; page < ListPageFixture::Page + 0x3000;
+         page += 0x1000) {
+        REQUIRE(f.CopyHolds(page, 5));
+    }
+
+    // A later dispatch over one of them copies it again, behind barriers of its own.
+    f.Dispatch(ListPageFixture::Page + 0x1000, 0x20, 6);
+    REQUIRE(f.runtime.pre_copy_barriers == 2);
+    REQUIRE(f.runtime.post_copy_barriers == 2);
+    REQUIRE(f.CopyHolds(ListPageFixture::Page + 0x1000, 6));
+    REQUIRE(f.CopyHolds(ListPageFixture::Page + 0x2000, 5));
+}
 
 TEST_CASE("A command list page is copied again after a DMA copy of data no GPU work wrote",
           "[buffer_ports]") {

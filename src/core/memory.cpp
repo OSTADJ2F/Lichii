@@ -43,6 +43,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2_async_readback.h"
+#include "video_core/nx2.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/rasterizer_download_area.h"
 
@@ -1088,11 +1089,26 @@ struct Memory::Impl {
             WriteToRasterizer(v_address, size);
             return;
         }
+        using namespace Kernel::Nx2ThreadStats;
+        if (!SampleWrite()) {
+            WriteToRasterizer(v_address, size);
+            CountMemoryCall(t_run);
+            return;
+        }
         auto& timing = system.CoreTiming();
+        // What two clock reads with nothing between them measure, times WriteSampleEvery.
+        static const u64 overhead16 = [&timing] {
+            constexpr u64 Pairs = 4096;
+            u64 sum = 0;
+            for (u64 i = 0; i < Pairs; ++i) {
+                const u64 begin = timing.GetClockTicks();
+                sum += timing.GetClockTicks() - begin;
+            }
+            return (sum * WriteSampleEvery + Pairs / 2) / Pairs;
+        }();
         const u64 start = timing.GetClockTicks();
         WriteToRasterizer(v_address, size);
-        Kernel::Nx2ThreadStats::CountMemory(Kernel::Nx2ThreadStats::t_run,
-                                            timing.GetClockTicks() - start, false);
+        CountSampledWrite(t_run, timing.GetClockTicks() - start, overhead16);
     }
 
     void EndRasterizerWrite() {
@@ -1132,11 +1148,20 @@ struct Memory::Impl {
                 // Short circuit the need to check for address/size
                 auto const do_collection = (address != 0 && size != 0)
                     && system.GPU().OnCPUWrite(address, size);
+                if (Kernel::Nx2ThreadStats::g_enabled) [[unlikely]] {
+                    using namespace Kernel::Nx2ThreadStats;
+                    CountWrite(core, do_collection ? WriteTracked : WriteUntracked);
+                    if (do_collection && Tegra::Nx2IsCommandListPage(address)) {
+                        CountWrite(core, WriteTrackedListPage);
+                    }
+                }
                 if (do_collection) {
                     current_area.last_address = subaddress;
                 } else {
                     return;
                 }
+            } else if (Kernel::Nx2ThreadStats::g_enabled) [[unlikely]] {
+                Kernel::Nx2ThreadStats::CountWrite(core, Kernel::Nx2ThreadStats::WriteSamePage);
             }
             gpu_dirty_managers[core].Collect(address, size);
             // A download writing to guest memory here may have looked at the collected writes

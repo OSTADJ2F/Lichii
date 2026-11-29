@@ -2118,6 +2118,18 @@ private:
         } else if (frames_ahead == -1 && app_program_id == OcarinaOfTimeProgramId) {
             frames_ahead = 1;
         }
+        // Hyrule Warriors: Age of Imprisonment waits for the previous frame only, where the auto
+        // mode waited for this one (no overlap). With =1 its fights put the GPU thread more than
+        // a frame behind a third of the time, and the fallback below also waited for this frame:
+        // ~4.7 ms of a 20.7 ms frame. Those presents return in the state its run-ahead ones
+        // already did (previous frame done, this one pending), and its command lists are copied
+        // at submit and again on resume. EDEN_NX2_FRAMES_AHEAD=1 keeps that fallback, =0 waits
+        // for this frame.
+        const bool previous_only =
+            frames_ahead_setting == -1 && app_program_id == Settings::HyruleWarriorsProgramId;
+        if (previous_only) {
+            frames_ahead = 1;
+        }
         constexpr u64 DuskbloodsNetworkTestProgramId = 0x0400D1D02399A000ULL;
         const bool duskbloods_auto_ahead =
             frames_ahead_setting == -1 && app_program_id == DuskbloodsNetworkTestProgramId;
@@ -2145,7 +2157,8 @@ private:
             // commands, then crashes, with a slow GPU). Wait for this frame too then. Not when a
             // suspended channel brought us here: this frame can't finish before the present
             // returns.
-            const bool gpu_behind = frames_ahead == 1 && m_previous_fence_id < 192 &&
+            const bool gpu_behind = frames_ahead == 1 && !previous_only &&
+                                    m_previous_fence_id < 192 &&
                                     !system.Host1x().GetSyncpointManager().IsReadyGuest(
                                         m_previous_fence_id, m_previous_fence_value);
             WaitForFrame(m_previous_fence_id, m_previous_fence_value);

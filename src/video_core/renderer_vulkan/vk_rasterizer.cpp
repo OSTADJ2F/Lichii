@@ -1168,6 +1168,17 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         Profile::Scope scope{Profile::Zone::PipelineLookup};
         return pipeline_cache.CurrentGraphicsPipeline();
     }()};
+    if (is_indirect) {
+        // Nx2DrawIndirect: the base instance into the driver constant buffer, for a pipeline that
+        // reads it (Maxwell3D::BackDrawIndirect).
+        auto& params = maxwell3d->draw_manager.indirect_state;
+        const GPUVAddr source = std::exchange(params.base_instance_source, 0);
+        const GPUVAddr dest = std::exchange(params.base_instance_dest, 0);
+        if (dest != 0 && pipeline &&
+            pipeline->ReadsConstantBuffer(0, params.base_instance_offset)) {
+            accelerate_dma.BufferCopy(source, dest, sizeof(u32));
+        }
+    }
     if (!pipeline) {
         report_failure("no pipeline");
         TraceRenderState(is_indexed, "no-pipeline", nullptr);
@@ -2496,6 +2507,7 @@ void RasterizerVulkan::DrawIndirect() {
         ++trace_indirect;
     }
     buffer_cache.SetDrawIndirect(&params);
+    (void)buffer_cache_runtime.TakeQuadsIndirect(); // Only this draw's binding makes one
     PrepareDraw(params.is_indexed, [this, &params] {
         if (VideoCommon::RenderTrace::SampleFrame(render_trace_frame) && render_trace_draws <= 2048) {
             LOG_DEBUG(Render_Vulkan,
@@ -2512,6 +2524,19 @@ void RasterizerVulkan::DrawIndirect() {
             if (!std::exchange(logged, true)) {
                 LOG_WARNING(Render_Vulkan, "Indirect task/mesh draw skipped");
             }
+            return;
+        }
+        if (const auto quads = buffer_cache_runtime.TakeQuadsIndirect()) {
+            // A quad draw: its indexed command, over the quad index buffer the binding made.
+            scheduler.Record([this, buffer_obj = quads->first, offset = quads->second,
+                              hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
+                if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                scheduler.TraceGpuWork(cmdbuf, hashes.first, hashes.second, {}, [&] {
+                    cmdbuf.DrawIndexedIndirect(buffer_obj, offset, 1, 0);
+                });
+            });
             return;
         }
         const auto indirect_buffer = buffer_cache.GetDrawIndirectBuffer();

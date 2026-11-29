@@ -489,7 +489,7 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
 
 /// GPU trace replay (docs/nx2/gpu-trace.md):
 ///   eden-cli --replay <trace> --out <dir> [--frames N] [--device N] [--gpu-accuracy low|high]
-///                     [--render-thread on|off]
+///                     [--render-thread on|off] [--dma-accuracy default|unsafe|safe]
 ///                     [--record <trace> --record-from <present> --record-presents N]
 ///   eden-cli --gpu-trace-sample <trace>: writes the synthetic trace.
 ///   eden-cli --gpu-trace-sample-draws <trace>: writes the synthetic trace of 3D draws.
@@ -530,6 +530,11 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
             Settings::values.gpu_accuracy.SetValue(std::string_view{argv[++i]} == "low"
                                                        ? Settings::GpuAccuracy::Low
                                                        : Settings::GpuAccuracy::High);
+        } else if (argument == "--dma-accuracy" && has_value) {
+            const std::string_view level{argv[++i]};
+            Settings::values.dma_accuracy.SetValue(level == "unsafe" ? Settings::DmaAccuracy::Unsafe
+                                                   : level == "safe" ? Settings::DmaAccuracy::Safe
+                                                                     : Settings::DmaAccuracy::Default);
         } else if (argument == "--render-thread" && has_value) {
             Settings::values.render_thread.SetValue(std::string_view{argv[++i]} != "off");
         } else if (options.trace.empty()) {

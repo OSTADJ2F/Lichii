@@ -10,7 +10,9 @@
 #include <cstring>
 
 #include "common/common_types.h"
+#include "common/game_presets.h"
 #include "common/logging.h"
+#include "common/settings.h"
 
 // Async read-back: a guest CPU read of GPU-written buffer memory (GPU::OnCPURead) has the GPU
 // thread submit the downloads and go on. The reading thread waits for that submission and writes
@@ -26,6 +28,14 @@
 //   (BufferCache::CheckReadDownload).
 // - EDEN_NX2_DMA_READ_VERIFY: every macro DMA read made without draining the split drains it
 //   too and is compared (CheckDmaRead).
+//
+// Last-landed reads (Hyrule Warriors: Age of Imprisonment, ReadLastLanded): a guest read that only
+// an early download the host GPU has not run yet covers takes what guest memory holds (the last
+// early download that landed) instead of waiting (BufferCache::FinishReadDownloads), only while
+// early downloads of GPU work at most BufferCache::MaxLastLandedFrames frames old brought every
+// byte of the area a download in flight still holds; other reads wait, a page's first ones among
+// them. The game reads its effect counters back after hundreds of particle dispatches a frame
+// with no fence on them, and waited ~12 ms a frame for them in fights.
 namespace VideoCore::AsyncReadback {
 
 /// EDEN_NX2_READ_CHECK's value: unset, 0 or not a number checks none.
@@ -33,8 +43,15 @@ namespace VideoCore::AsyncReadback {
     return value == nullptr ? 0 : static_cast<u64>(std::strtoull(value, nullptr, 10));
 }
 
+/// The titles whose reads take the last landed bytes.
+[[nodiscard]] constexpr bool ReadsLastLanded(u64 program_id) {
+    return program_id == Settings::HyruleWarriorsProgramId;
+}
+
 inline std::atomic<u64> g_read_check_every{ParseReadCheck(std::getenv("EDEN_NX2_READ_CHECK"))};
 inline std::atomic<bool> g_dma_read_verify{std::getenv("EDEN_NX2_DMA_READ_VERIFY") != nullptr};
+/// Tests: last-landed reads for any title.
+inline std::atomic<bool> g_read_last_landed{false};
 
 /// Called by VideoCore::CreateGPU: static initialization runs before the frontend loads
 /// nx2_switches.txt, so a switch set only there takes effect from that point on.
@@ -43,6 +60,16 @@ inline void ReadSwitch() {
                              std::memory_order_relaxed);
     g_dma_read_verify.store(std::getenv("EDEN_NX2_DMA_READ_VERIFY") != nullptr,
                             std::memory_order_relaxed);
+    if (ReadsLastLanded(Settings::GetCurrentProgramID())) {
+        LOG_INFO(HW_GPU, "Reads covered by an early download in flight take the last landed bytes");
+    }
+}
+
+/// Whether the running application's reads take the last landed bytes. It can change after
+/// ReadSwitch (an application the HOME menu starts), so it is asked each time.
+[[nodiscard]] inline bool ReadLastLanded() {
+    return g_read_last_landed.load(std::memory_order_relaxed) ||
+           ReadsLastLanded(Settings::GetCurrentProgramID());
 }
 
 /// EDEN_NX2_READ_CHECK: check 1 in this many read downloads, 0 for none.
@@ -85,8 +112,25 @@ enum class Read : u8 {
     Count,
 };
 
+/// Why no early download covered a read that flushed (BufferCache::GetFlushArea): its page was
+/// not learned yet, was learning (fewer reads of its writes in a row than early downloads need),
+/// had its early downloads stopped (writes without reads), or had them and none covered the read.
+enum class AsyncReason : u8 {
+    Unlearned,
+    Learning,
+    Stopped,
+    Uncovered,
+    Count,
+};
+
 /// Totals for the per-second line (EDEN_NX2_GPU_PROFILE), from every thread.
 struct Counters {
+    std::array<std::atomic<u64>, static_cast<size_t>(AsyncReason::Count)> async_reasons{};
+    /// Last-landed reads: reads whose GPU-modified bytes had all landed lately, which
+    /// took guest memory without a download of their own
+    std::atomic<u64> landed_recently{};
+    /// Early download pages dropped at MaxPendingEarlyDownloads or EarlyBytesPerFrame
+    std::atomic<u64> early_capped{};
     std::array<std::atomic<u64>, static_cast<size_t>(Read::Count)> reads{};
     /// From the read's request to its bytes in guest memory
     std::array<std::atomic<u64>, static_cast<size_t>(Read::Count)> read_ns{};
@@ -124,6 +168,11 @@ struct Counters {
     /// they set, and for those sent before the macro code changes
     std::atomic<u64> back_waits{};
     std::atomic<u64> back_wait_ns{};
+    /// Last-landed reads: reads that took the last landed bytes instead of waiting
+    std::atomic<u64> last_landed_reads{};
+    /// Last-landed reads: reads that waited as bytes they needed were older than
+    /// BufferCache::MaxLastLandedFrames or never landed
+    std::atomic<u64> last_landed_too_old{};
     std::atomic<u64> window_start{};
 };
 
@@ -188,6 +237,31 @@ inline void CountBackWait(u64 ns) {
     Add(g_counters.back_wait_ns, ns);
 }
 
+/// Last-landed reads: a read took the last landed bytes.
+inline void CountLastLanded() {
+    Add(g_counters.last_landed_reads, 1);
+}
+
+/// A read flushed, for this reason.
+inline void CountAsyncReason(AsyncReason reason) {
+    Add(g_counters.async_reasons[static_cast<size_t>(reason)], 1);
+}
+
+/// Last-landed reads: a read took bytes that landed lately, with no download of its own.
+inline void CountLandedRecently() {
+    Add(g_counters.landed_recently, 1);
+}
+
+/// Early download pages a cap dropped.
+inline void CountEarlyCapped(u64 pages) {
+    Add(g_counters.early_capped, pages);
+}
+
+/// Last-landed reads: a read waited, as bytes it needed had not landed lately.
+inline void CountLastLandedTooOld() {
+    Add(g_counters.last_landed_too_old, 1);
+}
+
 /// Logs the totals every 10 s and resets them, on whichever thread counting comes first.
 inline void MaybeReport() {
     auto& c = g_counters;
@@ -235,6 +309,14 @@ inline void MaybeReport() {
     const u64 back_dma_flush_ns = take(c.back_dma_flush_ns);
     const u64 back_waits = take(c.back_waits);
     const u64 back_wait_ns = take(c.back_wait_ns);
+    const u64 last_landed_reads = take(c.last_landed_reads);
+    const u64 last_landed_too_old = take(c.last_landed_too_old);
+    std::array<u64, static_cast<size_t>(AsyncReason::Count)> async_reasons{};
+    for (size_t i = 0; i < async_reasons.size(); ++i) {
+        async_reasons[i] = take(c.async_reasons[i]);
+    }
+    const u64 early_capped = take(c.early_capped);
+    const u64 landed_recently = take(c.landed_recently);
     constexpr auto async = static_cast<size_t>(Read::Async);
     constexpr auto in_flight = static_cast<size_t>(Read::InFlight);
     LOG_INFO(HW_GPU,
@@ -247,7 +329,11 @@ inline void MaybeReport() {
              "writes guest memory doesn't hold {:.0f} times, {:.0f} waited for the host GPU "
              "({:.1f} ms) | split's back ran {:.0f} macros that read memory ({:.1f} ms), their DMA "
              "reads {:.0f}, {:.0f} flushed GPU-modified words ({:.1f} ms writing caches out) | "
-             "front waited for them {:.0f} times ({:.1f} ms)",
+             "front waited for them {:.0f} times ({:.1f} ms) | reads that took the last landed "
+             "bytes {:.0f}, that waited as those were too old {:.0f}, that took bytes landed lately "
+             "with no download of their own {:.0f} | reads that flushed as their page "
+             "was not learned {:.0f}, learning {:.0f}, stopped {:.0f}, covered by no early "
+             "download {:.0f} | early download pages dropped at a cap {:.0f}",
              per_second(reads[async]), ms_per_second(read_ns[async]),
              per_second(reads[in_flight]), ms_per_second(read_ns[in_flight]),
              ms_per_second(flush_ns), per_second(reader_waits), ms_per_second(reader_wait_ns),
@@ -256,7 +342,12 @@ inline void MaybeReport() {
              ms_per_second(dma_wait_ns), per_second(dma_drained), per_second(clear_landings),
              per_second(clear_waits), ms_per_second(clear_wait_ns), per_second(back_macros),
              ms_per_second(back_macro_ns), per_second(back_dma_reads), per_second(back_dma_flushes),
-             ms_per_second(back_dma_flush_ns), per_second(back_waits), ms_per_second(back_wait_ns));
+             ms_per_second(back_dma_flush_ns), per_second(back_waits), ms_per_second(back_wait_ns),
+             per_second(last_landed_reads), per_second(last_landed_too_old),
+             per_second(landed_recently),
+             per_second(async_reasons[0]), per_second(async_reasons[1]),
+             per_second(async_reasons[2]), per_second(async_reasons[3]),
+             per_second(early_capped));
 }
 
 } // namespace VideoCore::AsyncReadback

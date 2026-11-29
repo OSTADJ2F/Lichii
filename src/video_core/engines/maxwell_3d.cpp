@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <fmt/ranges.h>
 #include "common/assert.h"
 #include "common/bit_util.h"
@@ -29,6 +30,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_cmdpage_diag.h"
+#include "video_core/nx2_draw_indirect_macro.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
@@ -1433,6 +1435,13 @@ struct Maxwell3D::FrontState {
     u64 back_last{};                 ///< The position after the last macro sent to the back
     std::atomic<u32> back_escapes{}; ///< Back macros that wrote outside their write set
     u32 back_escapes_seen{};
+
+    /// Nx2DrawIndirect: the GPU address of the indirect command of the DrawArraysIndirect call
+    /// being collected, once the back is to draw from it (FrontTakeDrawIndirectWords).
+    std::optional<GPUVAddr> indirect_command;
+    /// Macro starts that are DrawArraysIndirect or not, in the code of draw_indirect_generation.
+    std::unordered_map<u32, bool> draw_indirect_starts;
+    u64 draw_indirect_generation{~u64{0}};
 };
 
 namespace {
@@ -1961,6 +1970,26 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                                    method, engine.native_code, engine.native_code_generation, start,
                                    fs.parameters, native_data_ram, fs.regs)
             : nullptr;
+    if (fs.indirect_command) {
+        // A DrawArraysIndirect call whose indirect command the back draws from: the words the
+        // front was given for it stand in for words it never read.
+        const GPUVAddr command = *fs.indirect_command;
+        fs.indirect_command.reset();
+        if (fs.parameters.size() == Nx2DrawIndirect::CallParameters) {
+            FrontDrawIndirect(system, split, fs, command, fs.parameters[0]);
+        } else {
+            static std::atomic<bool> logged{};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                LOG_ERROR(HW_GPU, "DrawArraysIndirect call with {} parameters dropped",
+                          fs.parameters.size());
+            }
+        }
+        if (trace != nullptr) {
+            ListTrace::EndCall(*trace, true); // The words are the back's, as on the back
+        }
+        fs.parameters.clear();
+        return;
+    }
     const bool on_back = FrontRunOnBack(system, split, fs, engine, start);
     if (!on_back) {
         VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Macro};
@@ -2480,6 +2509,95 @@ void Maxwell3D::FinishFrontMacro(Core::System& system) {
     // What ProcessMacro and CallMacroMethod do around the macro.
     ConsumeSink(system);
     draw_manager.DrawDeferred(*this);
+}
+
+bool Maxwell3D::FrontTakeDrawIndirectWords(Core::System& system, VideoCommon::GpuSplit& split,
+                                           u32 method, u32 count, GPUVAddr address) {
+    namespace DrawIndirect = Nx2DrawIndirect;
+    if (count != DrawIndirect::CommandWords ||
+        method < MacroRegistersStart) {
+        return false;
+    }
+    auto& engine = GetNativeMacroEngine();
+    if (!engine.native_turing) {
+        return false;
+    }
+    auto& fs = Front(system, split);
+    // The call's draw.begin word came before the list; the four words are all that is left.
+    if (fs.executing_macro == 0 || fs.parameters.size() != 1 || fs.indirect_command) {
+        return false;
+    }
+    const auto positions = GetNativeMacroPositions();
+    const u32 start =
+        positions[((fs.executing_macro - MacroRegistersStart) >> 1) % positions.size()];
+    if (fs.draw_indirect_generation != engine.native_code_generation) {
+        fs.draw_indirect_starts.clear();
+        fs.draw_indirect_generation = engine.native_code_generation;
+    }
+    const auto [it, added] = fs.draw_indirect_starts.try_emplace(start, false);
+    if (added) {
+        it->second = DrawIndirect::IsDrawArraysIndirect(engine.native_code, start);
+        if (it->second) {
+            LOG_INFO(HW_GPU, "DrawArraysIndirect macro at {:#x}: GPU-written calls draw on the "
+                             "back from their command list",
+                     start);
+        }
+    }
+    if (!it->second) {
+        return false;
+    }
+    fs.indirect_command = address;
+    return true;
+}
+
+void Maxwell3D::FrontDrawIndirect(Core::System& system, VideoCommon::GpuSplit& split,
+                                  FrontState& fs, GPUVAddr command, u32 draw_begin) {
+    namespace DrawIndirect = Nx2DrawIndirect;
+    constexpr u32 cb_offset = MAXWELL3D_REG_INDEX(const_buffer.offset);
+    constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
+    constexpr u32 base_instance = MAXWELL3D_REG_INDEX(global_base_instance_index);
+    // The macro writes the base instance to the driver constant buffer before it draws: the back
+    // copies it there from the command on the host GPU.
+    FrontWrite(split, fs, cb_offset, DrawIndirect::BaseInstanceOffset, true, true);
+    split.Defer(
+        [this, system_ptr = &system, command, draw_begin] {
+            BackDrawIndirect(*system_ptr, command, draw_begin);
+        },
+        0, VideoCommon::GpuSplit::Writes::Caches);
+    // What the macro leaves: the base instance back at 0, in the register and the constant
+    // buffer. The vertex range registers keep their values on both sides.
+    FrontWrite(split, fs, base_instance, 0, true, true);
+    FrontWrite(split, fs, cb_offset, DrawIndirect::BaseInstanceOffset, true, true);
+    FrontWrite(split, fs, cb_data, 0, true, true);
+}
+
+void Maxwell3D::BackDrawIndirect(Core::System& system, GPUVAddr command, u32 draw_begin) {
+    namespace DrawIndirect = Nx2DrawIndirect;
+    // As ProcessMacro around a call: the state writes held in the sink, and the instances a call
+    // before this one left.
+    ConsumeSink(system);
+    draw_manager.DrawDeferred(*this);
+    auto& params = draw_manager.indirect_state;
+    // The macro writes the base instance to the driver constant buffer before it draws. The
+    // rasterizer copies it there from the command on the host GPU for a pipeline that reads that
+    // word: the copy makes the buffer GPU-written, which costs every later draw that binds it
+    // its fast upload path.
+    const GPUVAddr cb = regs.const_buffer.Address();
+    const u32 offset = regs.const_buffer.offset;
+    const bool in_buffer = cb != 0 && u64{offset} + sizeof(u32) <= regs.const_buffer.size;
+    params.base_instance_source = in_buffer ? command + 3 * sizeof(u32) : 0;
+    params.base_instance_dest = in_buffer ? cb + offset : 0;
+    params.base_instance_offset = offset;
+    params.is_byte_count = false;
+    params.is_indexed = false;
+    params.include_count = false;
+    params.count_start_address = 0;
+    params.indirect_start_address = command;
+    params.buffer_size = DrawIndirect::CommandWords * sizeof(u32);
+    params.max_draw_counts = 1;
+    params.stride = 0;
+    draw_manager.DrawArrayIndirect(
+        *this, static_cast<Regs::PrimitiveTopology>(DrawIndirect::Topology(draw_begin)));
 }
 
 } // namespace Tegra::Engines

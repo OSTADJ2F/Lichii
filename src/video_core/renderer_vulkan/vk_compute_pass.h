@@ -106,6 +106,27 @@ private:
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
 
+/// An indirect quad draw's command as the indexed command that draws it over the quad index
+/// buffer (Nx2DrawIndirect: Hyrule Warriors: Age of Imprisonment's particles).
+class QuadIndirectPass final : public ComputePass {
+public:
+    explicit QuadIndirectPass(const Device& device_, Scheduler& scheduler_,
+                              DescriptorPool& descriptor_pool_,
+                              StagingBufferPool& staging_buffer_pool_,
+                              ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
+    ~QuadIndirectPass();
+
+    /// The VkDrawIndexedIndirectCommand for the VkDrawIndirectCommand at `src_offset`, its
+    /// vertices clamped to `max_vertices`, in a buffer of its own.
+    std::pair<VkBuffer, VkDeviceSize> Assemble(VkBuffer src_buffer, u32 src_offset,
+                                               u32 max_vertices);
+
+private:
+    Scheduler& scheduler;
+    StagingBufferPool& staging_buffer_pool;
+    ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+};
+
 class ConditionalRenderingResolvePass final : public ComputePass {
 public:
     explicit ConditionalRenderingResolvePass(

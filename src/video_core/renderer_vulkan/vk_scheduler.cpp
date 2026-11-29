@@ -46,6 +46,25 @@ std::atomic<u64> g_profile_finish_ns{};
 std::atomic<u64> g_profile_window_start{};
 std::mutex g_profile_end_mutex;
 std::map<std::string, u64> g_profile_ends;
+std::map<std::string, u64> g_profile_submit_sites;
+
+std::string ShortSite(const char* file, u32 line) {
+    std::string_view name{file};
+    if (const auto slash = name.find_last_of("/\\"); slash != std::string_view::npos) {
+        name.remove_prefix(slash + 1);
+    }
+    return fmt::format("{}:{}", name, line);
+}
+
+/// EDEN_NX2_GPU_PROFILE: queue submissions by the Flush or Finish call that made them.
+void CountSubmitSite(const std::source_location& location) {
+    if (!VideoCommon::Nx2Profile::Enabled()) {
+        return;
+    }
+    std::string site = ShortSite(location.file_name(), location.line());
+    std::scoped_lock lock{g_profile_end_mutex};
+    ++g_profile_submit_sites[std::move(site)];
+}
 
 void CountRenderPassEnd(const char* file, u32 line) {
     if (!VideoCommon::Nx2Profile::Enabled()) {
@@ -91,6 +110,19 @@ void ReportSubmitCounts() {
     for (size_t i = 0; i < ends.size() && i < 16; ++i) {
         LOG_INFO(Render_Vulkan, "Render pass ends {:.0f}/s at {}",
                  static_cast<double>(ends[i].first) / seconds, ends[i].second);
+    }
+    std::vector<std::pair<u64, std::string>> submit_sites;
+    {
+        std::scoped_lock lock{g_profile_end_mutex};
+        for (const auto& [site, count] : g_profile_submit_sites) {
+            submit_sites.emplace_back(count, site);
+        }
+        g_profile_submit_sites.clear();
+    }
+    std::sort(submit_sites.rbegin(), submit_sites.rend());
+    for (size_t i = 0; i < submit_sites.size() && i < 16; ++i) {
+        LOG_INFO(Render_Vulkan, "Submits {:.0f}/s from {}",
+                 static_cast<double>(submit_sites[i].first) / seconds, submit_sites[i].second);
     }
 }
 }
@@ -205,6 +237,7 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
     }
+    CountSubmitSite(location);
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     const u64 signal_value = SubmitExecution(signal_semaphore, wait_semaphore);
     AllocateNewContext();
@@ -314,6 +347,7 @@ void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     }
     // When finishing, we need to wait for the submission to have executed on the device.
     const VideoCommon::StutterTrace::SiteScope site{VideoCommon::StutterTrace::Site::SchedulerFinish};
+    CountSubmitSite(location);
     const u64 presubmit_tick = CurrentTick();
     const bool profile = VideoCommon::Nx2Profile::Enabled();
     const u64 start = profile ? VideoCommon::Nx2Profile::Now() : 0;

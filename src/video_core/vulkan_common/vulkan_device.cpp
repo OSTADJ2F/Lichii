@@ -2598,6 +2598,12 @@ void Device::CollectToolingInfo() {
     if (!extensions.tooling_info) {
         return;
     }
+    // Nsight Systems 2026.3's Vulkan injection hooks this call and jumps to a null pointer.
+    if (const char* skip = std::getenv("EDEN_NX2_SKIP_TOOLING_INFO");
+        skip != nullptr && skip[0] != '\0' && skip[0] != '0') {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_SKIP_TOOLING_INFO: not asking for attached tools");
+        return;
+    }
     auto tools{physical.GetPhysicalDeviceToolProperties()};
     for (const VkPhysicalDeviceToolProperties& tool : tools) {
         const std::string_view name = tool.name;

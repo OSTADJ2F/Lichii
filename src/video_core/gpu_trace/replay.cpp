@@ -15,6 +15,10 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/stb.h"
@@ -48,8 +52,28 @@ class HeadlessWindow final : public Core::Frontend::EmuWindow {
 public:
     HeadlessWindow(u32 width, u32 height) {
         window_info.type = Core::Frontend::WindowSystemType::Headless;
+#ifdef _WIN32
+        // NVIDIA's Windows driver has no VK_EXT_headless_surface: a window that is never shown
+        // gives the swapchain a surface on any Windows driver.
+        hwnd = CreateWindowExW(0, L"STATIC", L"Lichii GPU trace replay", WS_OVERLAPPEDWINDOW,
+                               CW_USEDEFAULT, CW_USEDEFAULT, static_cast<int>(width),
+                               static_cast<int>(height), nullptr, nullptr,
+                               GetModuleHandleW(nullptr), nullptr);
+        if (hwnd != nullptr) {
+            window_info.type = Core::Frontend::WindowSystemType::Windows;
+            window_info.render_surface = hwnd;
+        }
+#endif
         UpdateCurrentFramebufferLayout(width, height);
     }
+#ifdef _WIN32
+    ~HeadlessWindow() override {
+        if (hwnd != nullptr) {
+            DestroyWindow(hwnd);
+        }
+    }
+    HWND hwnd{};
+#endif
 
     std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
         return std::make_unique<HeadlessContext>();
@@ -274,6 +298,8 @@ bool Replayer::BringUp(std::string& error) {
     Settings::values.memory_layout_mode.SetValue(
         static_cast<Settings::MemoryLayout>(config.value("memory_layout", 0)));
     Settings::values.resolution_setup.SetValue(Settings::ResolutionSetup::Res1X);
+    // A replay runs as fast as the host: no display pacing.
+    Settings::values.vsync_mode.SetValue(Settings::VSyncMode::Immediate);
     Settings::SetCurrentProgramID(program_id);
     Settings::SetCurrentProgramIsSwitch2(switch2);
 

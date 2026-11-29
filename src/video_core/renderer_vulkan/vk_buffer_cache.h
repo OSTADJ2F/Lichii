@@ -7,6 +7,9 @@
 
 #include <deque>
 #include <limits>
+#include <optional>
+#include <source_location>
+#include <utility>
 
 #include <boost/container/small_vector.hpp>
 
@@ -164,7 +167,7 @@ public:
 
     void Finish();
 
-    void FinishForHostRead();
+    void FinishForHostRead(std::source_location location = std::source_location::current());
 
     /// FinishForHostRead without the wait: submits, and returns the tick to wait for.
     u64 SubmitForHostRead();
@@ -204,13 +207,15 @@ public:
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
-    void PreCopyBarrier();
+    void PreCopyBarrier(std::source_location location = std::source_location::current());
 
+    /// `location`: the caller, which the profile's render pass ends are counted by.
     void CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                    bool can_reorder_upload = false);
+                    bool can_reorder_upload = false,
+                    std::source_location location = std::source_location::current());
 
-    void PostCopyBarrier();
+    void PostCopyBarrier(std::source_location location = std::source_location::current());
 
     void ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value);
 
@@ -218,6 +223,16 @@ public:
                          u32 base_vertex, VkBuffer buffer, u32 offset, u32 size);
 
     void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count);
+
+    /// An indirect quad draw from the command at `offset`: binds the quad index buffer from
+    /// vertex 0 and makes the indexed command that draws the quads over it (TakeQuadsIndirect).
+    void PrepareQuadsIndirect(VkBuffer command, u32 offset);
+    /// The indexed command PrepareQuadsIndirect made, once.
+    [[nodiscard]] std::optional<std::pair<VkBuffer, VkDeviceSize>> TakeQuadsIndirect() {
+        return std::exchange(quads_indirect, std::nullopt);
+    }
+    /// The vertices an indirect quad draw can reach: the quad index buffer it binds covers them.
+    static constexpr u32 QuadIndirectMaxVertices = 1U << 18;
 
     bool WidensUint8IndicesOnHost() const {
         return device.IsMoltenVK() && !device.IsExtIndexTypeUint8Supported();
@@ -436,6 +451,8 @@ private:
     u32 vertex_repack_mask{};
     bool static_vertex_repack{};
     QuadIndexedPass quad_index_pass;
+    QuadIndirectPass quad_indirect_pass;
+    std::optional<std::pair<VkBuffer, VkDeviceSize>> quads_indirect;
 
     struct RetiredSparseSource {
         Buffer buffer;

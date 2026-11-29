@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// An indirect quad draw's command (vertex count, instance count, first vertex, first instance) as
+// the indexed command that draws it over the quad index buffer (6 indices a quad from vertex 0):
+// the first vertex becomes the vertex offset. Vertices past max_vertices, which the bound index
+// buffer covers, are dropped.
+
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer Command {
+    uint command[];
+};
+
+layout(std430, binding = 1) writeonly buffer Indexed {
+    uint indexed[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint word_offset;
+    uint max_vertices;
+};
+
+void main() {
+    const uint vertices = min(command[word_offset], max_vertices);
+    indexed[0] = (vertices / 4u) * 6u;
+    indexed[1] = command[word_offset + 1u];
+    indexed[2] = 0u;
+    indexed[3] = command[word_offset + 2u];
+    indexed[4] = command[word_offset + 3u];
+}

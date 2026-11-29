@@ -254,6 +254,24 @@ void Report(u64 now) {
                  core, seconds, d[FastmemFaults], d[FastmemRecompiles]);
 #endif
     }
+
+    static std::array<u64, WriteKinds> previous_writes{};
+    std::array<u64, WriteKinds> writes{};
+    for (const WriteSplit& slot : g_write_splits) {
+        for (size_t kind = 0; kind < WriteKinds; ++kind) {
+            writes[kind] += slot.counts[kind].load(std::memory_order_relaxed);
+        }
+    }
+    const auto written = [&](WriteKind kind) {
+        return per_frame(writes[kind] - previous_writes[kind]);
+    };
+    LOG_INFO(Kernel,
+             "Writes of GPU-cached memory per frame, all threads: {:.0f} to the page of the "
+             "core's last tracked write, {:.0f} to pages the buffer cache keeps tracking ({:.0f} "
+             "of them command list pages), {:.0f} to pages it untracked",
+             written(WriteSamePage), written(WriteTracked), written(WriteTrackedListPage),
+             written(WriteUntracked));
+    previous_writes = writes;
 }
 
 void MaybeReport(u64 now) {

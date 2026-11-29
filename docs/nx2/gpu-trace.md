@@ -19,7 +19,7 @@ The replay needs no game, no window and no keys. It brings up the GPU on a bare 
 - `frame-NNNN.png`: the composited frame at the size of its largest layer (crop rectangle), through the renderer's screenshot path.
 - `frames.json`: per frame its file, size, XXH3-128 hash of the RGBA bytes and the wall time since the previous frame, plus the program id and the device that replayed it.
 
-The window is a `VK_EXT_headless_surface` surface (`WindowSystemType::Headless`), so any Vulkan driver with that extension works, Mesa's lavapipe included.
+The window is a `VK_EXT_headless_surface` surface (`WindowSystemType::Headless`), so any Vulkan driver with that extension works, Mesa's lavapipe included. On Windows it is a window that is never shown instead, as NVIDIA's driver has no headless surface. A replay presents without vsync. `--gpu-accuracy low|high`, `--dma-accuracy default|unsafe|safe` and `--render-thread on|off` set those settings for the replay.
 
 `eden-cli --gpu-trace-sample <trace>` writes a synthetic trace that needs no game: one Switch 2 channel whose four frames are two CPU-written images and two sets of 3D engine clears (whole and scissored). The unit tests read it back (`[gpu_trace]`).
 

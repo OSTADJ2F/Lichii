@@ -3108,6 +3108,12 @@ public:
             size_t buffer_size;
             size_t max_draw_counts;
             size_t stride;
+            /// Nx2DrawIndirect: the command's base instance word, for the driver constant
+            /// buffer word at base_instance_dest (base_instance_offset into the buffer); copied
+            /// on the host GPU only for a pipeline that reads that far. 0: none.
+            GPUVAddr base_instance_source;
+            GPUVAddr base_instance_dest;
+            u32 base_instance_offset;
         };
         void ProcessMethodCall(Maxwell3D& maxwell3d, u32 method, u32 argument);
         void Clear(Maxwell3D& maxwell3d, u32 layer_count);
@@ -3238,6 +3244,11 @@ public:
                          u32 argument, bool is_last_call);
     void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                               const u32* base_start, u32 amount, u32 methods_pending);
+    /// Split front (Nx2DrawIndirect): the GPU-written words at `address` are the indirect command
+    /// of the DrawArraysIndirect call the front is collecting. True when the back draws from
+    /// them: the front then ignores the `count` words it is given for them.
+    bool FrontTakeDrawIndirectWords(Core::System& system, VideoCommon::GpuSplit& split,
+                                    u32 method, u32 count, GPUVAddr address);
 
     bool ShouldExecute() const {
         return execute_on;
@@ -3536,6 +3547,9 @@ private:
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state);
     void FrontVerify(VideoCommon::GpuSplit& split, FrontState& state);
     void FinishFrontMacro(Core::System& system);
+    void FrontDrawIndirect(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
+                           GPUVAddr command, u32 draw_begin);
+    void BackDrawIndirect(Core::System& system, GPUVAddr command, u32 draw_begin);
     std::unique_ptr<FrontState> front;
     bool front_macros{};
     // EDEN_NX2_SPLIT_VERIFY: the last SET_SHADOW_RAM_CONTROL writes each side saw (argument,
