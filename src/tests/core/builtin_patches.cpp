@@ -436,6 +436,80 @@ TEST_CASE("Wonder Switch 2 Edition 60 FPS pins its rate and interval together", 
     }
 }
 
+TEST_CASE("Wonder RenoDX Compositor is an opt-in patch of the window and format tables",
+          "[patch_manager][wonder_compositor]") {
+    constexpr u64 TitleId = 0x010015100B514000;
+    constexpr std::string_view Name = "RenoDX Compositor (built-in)";
+    struct Site {
+        size_t offset;
+        std::vector<u8> original;
+        std::vector<u8> replacement;
+    };
+    const std::array Sites{
+        Site{0x5BBBB8, {0xA8, 0x04, 0x80, 0x52}, {0x28, 0x05, 0x80, 0x52}},
+        Site{0x2B73278,
+             {0x0B, 0x0B, 0x0A, 0x00, 0x02, 0x01, 0x00, 0xFF, 0x04, 0x03,
+              0x00, 0x00, 0x01, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00},
+             {0x10, 0x10, 0x10, 0x10, 0x01, 0x00, 0x03, 0x02, 0x08, 0x04,
+              0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00}},
+        Site{0x2B7381C, {0x3F, 0x00, 0x00, 0x00}, {0x29, 0x00, 0x00, 0x00}},
+    };
+    PatchManagerTestContext context;
+    const auto manager = context.Manager(TitleId);
+    Settings::values.disabled_addons.erase(TitleId);
+    SCOPE_EXIT {
+        Settings::values.disabled_addons.erase(TitleId);
+    };
+
+    Loader::NSOHeader header{};
+    header.magic = Common::MakeMagic('N', 'S', 'O', '0');
+    header.build_id = {0xFF, 0x77, 0x3E, 0x90, 0x97, 0x2D, 0x54, 0x4E, 0xB7, 0x94,
+                       0x06, 0xEA, 0xA6, 0x53, 0x96, 0xD5, 0x3C, 0x43, 0xEF, 0xB9};
+    std::vector<u8> nso(sizeof(header) + 0x2B7381C + 0x10);
+    std::memcpy(nso.data(), &header, sizeof(header));
+    for (const auto& site : Sites) {
+        std::ranges::copy(site.original, nso.begin() + sizeof(header) + site.offset);
+    }
+
+    SECTION("Listed unchecked with a description and not applied by default") {
+        const auto patches = manager.GetPatches();
+        const auto patch = std::ranges::find(patches, Name, &FileSys::Patch::name);
+        REQUIRE(patch != patches.end());
+        CHECK(patch->off_by_default);
+        CHECK_FALSE(patch->enabled);
+        CHECK_FALSE(patch->description.empty());
+        CHECK_FALSE(manager.HasNSOPatch(header.build_id, "main"));
+        REQUIRE(manager.PatchNSO(nso, "main") == nso);
+    }
+
+    SECTION("Checked in Add-Ons") {
+        Settings::values.disabled_addons[TitleId] = {FileSys::EnabledAddonKey(Name)};
+        SECTION("Every record is applied and nothing else changes") {
+            CHECK(manager.HasNSOPatch(header.build_id, "main"));
+            auto expected = nso;
+            for (const auto& site : Sites) {
+                std::ranges::copy(site.replacement, expected.begin() + sizeof(header) + site.offset);
+            }
+            REQUIRE(manager.PatchNSO(nso, "main") == expected);
+        }
+        SECTION("Other bytes at any site skip") {
+            for (const auto& site : Sites) {
+                auto changed = nso;
+                changed[sizeof(header) + site.offset] ^= 1;
+                REQUIRE(manager.PatchNSO(changed, "main") == changed);
+            }
+        }
+        SECTION("Other build id skips") {
+            header.build_id.back() ^= 1;
+            std::memcpy(nso.data(), &header, sizeof(header));
+            REQUIRE(manager.PatchNSO(nso, "main") == nso);
+        }
+        SECTION("Other module skips") {
+            REQUIRE(manager.PatchNSO(nso, "sdk") == nso);
+        }
+    }
+}
+
 TEST_CASE("Built-in Max Resolution patch defers to a user mod at the same offset",
           "[patch_manager]") {
     SECTION("A different word from the mod is kept") {

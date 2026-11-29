@@ -776,6 +776,26 @@ constexpr std::array HYRULE_COMPOSITOR_RECORDS{
     BuiltinPatchRecord{0x1F7F68C, HYRULE_COMPOSITOR_RGBA16F, HYRULE_COMPOSITOR_ORIGINAL},
 };
 
+// Super Mario Bros. Wonder (v1.2.0): the game's window and its R11G11B10F targets become RGBA16F.
+// The window format is a `mov w8, #imm` (0x25 RGBA8 -> 0x29 RGBA16F); in the engine texture-format
+// table, enum 26 (R11G11B10F) maps to NVN RGBA16F, and its per-format info row is replaced by the
+// RGBA16F row (43) so the size and reverse lookups agree.
+constexpr std::array<u8, 4> WONDER_WINDOW_RGBA8{0xA8, 0x04, 0x80, 0x52};
+constexpr std::array<u8, 4> WONDER_WINDOW_RGBA16F{0x28, 0x05, 0x80, 0x52};
+constexpr std::array<u8, 4> WONDER_R11G11B10F_NVN{0x3F, 0x00, 0x00, 0x00};
+constexpr std::array<u8, 4> WONDER_RGBA16F_NVN{0x29, 0x00, 0x00, 0x00};
+constexpr std::array<u8, 20> WONDER_R11G11B10F_ROW{0x0B, 0x0B, 0x0A, 0x00, 0x02, 0x01, 0x00,
+                                                   0xFF, 0x04, 0x03, 0x00, 0x00, 0x01, 0x01,
+                                                   0x01, 0x00, 0x01, 0x00, 0x00, 0x00};
+constexpr std::array<u8, 20> WONDER_RGBA16F_ROW{0x10, 0x10, 0x10, 0x10, 0x01, 0x00, 0x03,
+                                                0x02, 0x08, 0x04, 0x00, 0x00, 0x01, 0x00,
+                                                0x01, 0x00, 0x01, 0x00, 0x00, 0x00};
+constexpr std::array WONDER_COMPOSITOR_RECORDS{
+    BuiltinPatchRecord{0x5BBBB8, WONDER_WINDOW_RGBA16F, WONDER_WINDOW_RGBA8},
+    BuiltinPatchRecord{0x2B73278, WONDER_RGBA16F_ROW, WONDER_R11G11B10F_ROW},
+    BuiltinPatchRecord{0x2B7381C, WONDER_RGBA16F_NVN, WONDER_R11G11B10F_NVN},
+};
+
 constexpr std::array BUILTIN_PATCHES{
     // Ocarina of Time takes its "dynamic resolution disabled" path, so the 3D renders at full scale
     // instead of following the GPU-time controller down to its 480p floor.
@@ -951,6 +971,18 @@ constexpr std::array BUILTIN_PATCHES{
         .description = "Yoshi and the Mysterious Book 2.0.0 only. Renders gameplay at full "
                        "scene resolution with FXAA instead of temporal AA for a sharper image. "
                        "Expect more aliasing in motion and likely higher GPU cost.",
+    },
+    BuiltinPatch{
+        .name = "RenoDX Compositor (built-in)",
+        .title_id = 0x010015100B514000,
+        .module = "main",
+        .build_id = "FF773E90972D544EB79406EAA65396D53C43EFB9",
+        .records = WONDER_COMPOSITOR_RECORDS,
+        .off_by_default = true,
+        .description = "RenoDX Compositor patch, for use with the Super Mario Bros. Wonder RenoDX "
+                       "add-on. The game's window becomes an FP16 scRGB image and its R11G11B10F "
+                       "buffers become RGBA16F, which uses more GPU memory bandwidth. The image is "
+                       "dimmer without the add-on. Restart the game to apply.",
     },
     BuiltinPatch{
         .name = "60 FPS (built-in)",
