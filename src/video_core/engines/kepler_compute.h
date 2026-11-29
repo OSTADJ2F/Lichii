@@ -311,6 +311,7 @@ private:
 
     bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor);
     bool BypassOotBaseNetwork();
+    bool ReplaceHyruleFsr();
     void ProcessNativeReportSemaphore(u32 argument);
     void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
     /// Texture descriptor that the handle at `offset` in constant buffer 0 selects.
@@ -369,6 +370,11 @@ private:
     /// copy (the network's matrix passes cost tens of milliseconds per frame). Cleared after the
     /// copy.
     std::optional<Texture::TICEntry> native_upscale_input;
+    /// Hyrule Warriors: Age of Imprisonment's FSR 1 passes with the scene scaled up
+    /// (ReplaceHyruleFsr): the image the last EASU blit wrote, which the RCAS pass reads next,
+    /// and whether a pass that could not be replaced turned the replacement off.
+    GPUVAddr hyrule_fsr_easu_output{};
+    bool hyrule_fsr_disabled{};
     /// Native dispatches left to skip while a retained network is being replaced (bounded, so a
     /// non-network pass cannot silence the engine forever).
     u32 network_skip_remaining{};

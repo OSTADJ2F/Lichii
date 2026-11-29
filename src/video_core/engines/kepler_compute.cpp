@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include "common/assert.h"
 #include "common/dkb_frame_trace.h"
+#include "common/game_presets.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -38,6 +39,7 @@
 #include "video_core/engines/native_upscale.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/game_dlss_status.h"
+#include "video_core/hyrule_fsr.h"
 #include "video_core/memory_manager.h"
 #include "video_core/native_query_trace.h"
 #include "video_core/oot_network.h"
@@ -808,6 +810,9 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
             return true;
         }
     }
+    if (ReplaceHyruleFsr()) {
+        return true;
+    }
     if (BypassOotBaseNetwork()) {
         return true;
     }
@@ -1391,6 +1396,146 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
                  output->Address(), width, height);
     }
     return copied;
+}
+
+/// Hyrule Warriors: Age of Imprisonment's FSR 1 passes while the scene is scaled up
+/// (hyrule_fsr.h): EASU becomes a bilinear blit of its input region, and the RCAS pass reading
+/// that blit's output a copy. A recognized pass that can't be replaced turns this off for the
+/// session, so the game's own passes run on every later frame.
+bool KeplerCompute::ReplaceHyruleFsr() {
+    namespace HyruleFsr = VideoCommon::HyruleFsr;
+    if (hyrule_fsr_disabled || Settings::values.resolution_info.up_factor <= 1.0f ||
+        Settings::GetCurrentProgramID() != Settings::HyruleWarriorsProgramId) {
+        return false;
+    }
+    const auto [reads, stores] = NativeImageHandles(regs.code_loc.Address());
+    const auto input = reads.size() == 1 ? ConstBuffer0Image(reads.front()) : std::nullopt;
+    const auto output = stores.size() == 1 ? ConstBuffer0Image(stores.front()) : std::nullopt;
+    static const bool trace = std::getenv("EDEN_NX2_HYRULE_FSR_TRACE") != nullptr;
+    static std::unordered_set<GPUVAddr> traced;
+    if (trace && traced.size() < 512 && traced.insert(regs.code_loc.Address()).second) {
+        const auto image = [](const std::optional<Texture::TICEntry>& tic) {
+            return tic ? fmt::format("{:#x} {}x{} format {:#x}", tic->Address(), tic->Width(),
+                                     tic->Height(), static_cast<u32>(tic->format.Value()))
+                       : std::string{"-"};
+        };
+        LOG_INFO(HW_GPU,
+                 "Hyrule FSR trace: program {:#x} grid {}x{}x{} reads {:#x} stores {:#x} input {} "
+                 "output {}",
+                 regs.code_loc.Address(), launch_description.grid_dim_x.Value(),
+                 launch_description.grid_dim_y.Value(), launch_description.grid_dim_z.Value(),
+                 fmt::join(reads, ","), fmt::join(stores, ","), image(input), image(output));
+    }
+    if (!input || !output || input->Address() == 0 || output->Address() == 0 ||
+        input->Address() == output->Address() ||
+        !HyruleFsr::GridCovers(launch_description.grid_dim_x, launch_description.grid_dim_y,
+                               launch_description.grid_dim_z, output->Width(),
+                               output->Height())) {
+        return false;
+    }
+    const bool rcas = hyrule_fsr_easu_output != 0 && input->Address() == hyrule_fsr_easu_output;
+    if (rcas && (input->Width() != output->Width() || input->Height() != output->Height())) {
+        return false;
+    }
+    // The constants: EASU's 16 words or RCAS's first 2, then the square flag.
+    constexpr u32 scan_bytes = 0x400;
+    std::array<u32, scan_bytes / sizeof(u32)> words{};
+    std::optional<HyruleFsr::EasuInput> region;
+    std::optional<u32> square_flag;
+    for (u32 slot = 0; slot < NumConstBuffers && !square_flag; ++slot) {
+        const auto& cbuf = launch_description.const_buffer_config[slot];
+        const GPUVAddr address = (GPUVAddr{cbuf.address_high} << 32) | cbuf.address_low;
+        const u32 size = (std::min)(static_cast<u32>(cbuf.size.Value()), scan_bytes);
+        if (!((launch_description.const_buffer_enable_mask >> slot) & 1) || size < 16 ||
+            !memory_manager.IsFullyMappedRange(address, size)) {
+            continue;
+        }
+        memory_manager.ReadBlock(address, words.data(), size);
+        const u32 count = size / sizeof(u32);
+        const u32 needed = rcas ? 2 : 16;
+        for (u32 word = 0; word + needed <= count; word += 4) {
+            if (rcas) {
+                if (!HyruleFsr::IsRcas(std::span<const u32, 2>{&words[word], 2})) {
+                    continue;
+                }
+            } else {
+                region = HyruleFsr::ParseEasu(std::span<const u32, 16>{&words[word], 16},
+                                              input->Width(), input->Height(), output->Width(),
+                                              output->Height());
+                if (!region) {
+                    continue;
+                }
+            }
+            // Past the end of the buffer the shader reads 0.
+            const u32 flag_word = word + HyruleFsr::SquareFlagWord;
+            square_flag = flag_word < count ? words[flag_word] : 0;
+            break;
+        }
+    }
+    const char* const pass = rcas ? "RCAS" : "EASU";
+    if (!square_flag) {
+        if (rcas) {
+            static bool warned = false;
+            if (!std::exchange(warned, true)) {
+                LOG_WARNING(HW_GPU,
+                            "Hyrule Warriors: the pass reading the FSR 1 EASU blit {:#x} has no "
+                            "RCAS constants; it runs as is",
+                            input->Address());
+            }
+        }
+        return false;
+    }
+    const auto disable = [&](std::string_view reason) {
+        hyrule_fsr_disabled = true;
+        hyrule_fsr_easu_output = 0;
+        LOG_WARNING(HW_GPU,
+                    "Hyrule Warriors: FSR 1 {} pass not replaced ({}); the game's FSR passes run "
+                    "at 1080p from now on",
+                    pass, reason);
+        return false;
+    };
+    if (*square_flag == 1) {
+        return disable("it squares its output");
+    }
+    const auto source = HyruleFsr::BlitSurface(*input, true);
+    const auto destination = HyruleFsr::BlitSurface(*output, false);
+    if (!source || !destination) {
+        return disable(fmt::format("formats {:#x}/{:#x}", static_cast<u32>(input->format.Value()),
+                                   static_cast<u32>(output->format.Value())));
+    }
+    const u32 src_x = rcas ? 0 : region->x;
+    const u32 src_y = rcas ? 0 : region->y;
+    const u32 src_width = rcas ? input->Width() : region->width;
+    const u32 src_height = rcas ? input->Height() : region->height;
+    const Fermi2D::Config config{
+        .operation = Fermi2D::Operation::SrcCopy,
+        .filter = rcas ? Fermi2D::Filter::Point : Fermi2D::Filter::Bilinear,
+        .must_accelerate = true,
+        .dst_x0 = 0,
+        .dst_y0 = 0,
+        .dst_x1 = static_cast<s32>(output->Width()),
+        .dst_y1 = static_cast<s32>(output->Height()),
+        .src_x0 = static_cast<s32>(src_x),
+        .src_y0 = static_cast<s32>(src_y),
+        .src_x1 = static_cast<s32>(src_x + src_width),
+        .src_y1 = static_cast<s32>(src_y + src_height),
+    };
+    if (!rasterizer->AccelerateSurfaceCopy(*source, *destination, config)) {
+        return disable("the blit failed");
+    }
+    hyrule_fsr_easu_output = rcas ? 0 : output->Address();
+    static std::array<bool, 2> logged{};
+    if (!std::exchange(logged[rcas ? 1 : 0], true)) {
+        LOG_INFO(HW_GPU,
+                 "Hyrule Warriors: FSR 1 {} pass replaced by a {} at {}x: {:#x} {}x{} (region "
+                 "{}x{} at {},{}, format {:#x}) -> {:#x} {}x{} (format {:#x}), flag {}",
+                 pass, rcas ? "copy" : "bilinear blit",
+                 Settings::values.resolution_info.up_factor, input->Address(), input->Width(),
+                 input->Height(), src_width, src_height, src_x, src_y,
+                 static_cast<u32>(source->format), output->Address(), output->Width(),
+                 output->Height(), static_cast<u32>(destination->format), *square_flag);
+    }
+    return true;
 }
 
 std::atomic<u32> g_nx2_trace_draws_after_upscale{};
