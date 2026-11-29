@@ -2619,7 +2619,9 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
 
 template <class P>
 bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
-    if (!image.IsSafeGpuCopy() || True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
+    if (!image.IsSafeGpuCopy() ||
+        True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels |
+                            ImageFlagBits::HostFloat))) {
         return false;
     }
     if (image.info.num_samples == 1) {
@@ -3701,8 +3703,9 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     }
     image.dirty_layers.clear();
 
-    if (True(image.flags & ImageFlagBits::Unbacked)) {
-        // Nothing to upload into (and staging it could take tens of GB).
+    if (True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::HostFloat))) {
+        // Nothing to upload into (and staging it could take tens of GB), or a host image whose
+        // texels are not the guest's.
         runtime.TransitionImageLayout(image);
         return;
     }

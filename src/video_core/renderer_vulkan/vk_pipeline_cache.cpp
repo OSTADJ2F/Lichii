@@ -49,6 +49,7 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu_logging/gpu_logging.h"
+#include "video_core/host_float_window.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -1066,6 +1067,44 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
         maxwell3d->dirty.flags[Dirty::VertexInput] = true;
     }
     graphics_key.state.Refresh(*maxwell3d, dynamic_features);
+    if (auto& windows = VideoCore::HostFloatWindow::Registry::Instance(); windows.GateOpen()) {
+        // A RenoDX window and the main scene colour buffer are drawn into RGBA16F host images
+        // (see vk_texture_cache.cpp).
+        for (size_t index = 0; index < maxwell3d->regs.rt.size(); ++index) {
+            const auto& target = maxwell3d->regs.rt[index];
+            const bool window_format = target.format == Tegra::RenderTargetFormat::A8B8G8R8_UNORM ||
+                                       target.format == Tegra::RenderTargetFormat::A8B8G8R8_SRGB;
+            const bool scene = target.format == Tegra::RenderTargetFormat::B10G11R11_FLOAT &&
+                               !target.tile_mode.is_pitch_linear &&
+                               VideoCore::HostFloatWindow::IsSceneTarget(target.width,
+                                                                         target.height);
+            if (!window_format && !scene) {
+                continue;
+            }
+            const auto address = gpu_memory->GpuToCpuAddress(target.Address());
+            if (scene) {
+                graphics_key.state.color_formats[index] =
+                    static_cast<u8>(Tegra::RenderTargetFormat::R16G16B16A16_FLOAT);
+                static std::once_flag scene_logged;
+                std::call_once(scene_logged, [&] {
+                    LOG_INFO(Render_Vulkan,
+                             "RenoDX scene draw: target {} at {:#x} ({}x{}) uses an RGBA16F "
+                             "pipeline (guest format B10G11R11_FLOAT)",
+                             index, address.value_or(0), target.width, target.height);
+                });
+            } else if (address && windows.Find(*address)) {
+                graphics_key.state.color_formats[index] =
+                    static_cast<u8>(Tegra::RenderTargetFormat::R16G16B16A16_FLOAT);
+                static std::once_flag logged;
+                std::call_once(logged, [&] {
+                    LOG_INFO(Render_Vulkan,
+                             "RenoDX window draw: target {} at {:#x} uses an RGBA16F pipeline "
+                             "(guest format {})",
+                             index, *address, static_cast<u32>(target.format));
+                });
+            }
+        }
+    }
     if (mesh_draw) {
         // Before the transitions, which hold the lender's key
         if (!mesh_vertex_inputs_seeded) {

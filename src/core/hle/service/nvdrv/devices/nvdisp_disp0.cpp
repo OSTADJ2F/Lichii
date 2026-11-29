@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <mutex>
 
 #include <boost/container/small_vector.hpp>
 
@@ -17,6 +18,7 @@
 #include "core/hle/service/nvdrv/devices/nvdisp_disp0.h"
 #include "core/perf_stats.h"
 #include "video_core/gpu.h"
+#include "video_core/host_float_window.h"
 
 namespace Service::Nvidia::Devices {
 
@@ -68,8 +70,21 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
     output_fences.reserve(sorted_layers.size());
 
     for (auto& layer : sorted_layers) {
+        const DAddr layer_address = nvmap.GetHandleAddress(layer.buffer_handle);
+        // The host image of a RenoDX window is RGBA16F scRGB (video_core/host_float_window.h).
+        const bool host_float = VideoCore::HostFloatWindow::Registry::Instance()
+                                    .Find(layer_address + layer.offset)
+                                    .has_value();
+        if (host_float) {
+            static std::once_flag logged;
+            std::call_once(logged, [&] {
+                LOG_INFO(Service_NVDRV,
+                         "RenoDX window presented as scRGB: address={:#x}, nits_per_unit={}",
+                         layer_address + layer.offset, VideoCore::HostFloatWindow::NitsPerUnit);
+            });
+        }
         output_layers.emplace_back(Tegra::FramebufferConfig{
-            .address = nvmap.GetHandleAddress(layer.buffer_handle),
+            .address = layer_address,
             .offset = layer.offset,
             .width = layer.width,
             .height = layer.height,
@@ -79,6 +94,8 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
             .crop_rect = layer.crop_rect,
             .blending = ConvertBlending(layer.blending),
             .layer_stack_mask = layer.layer_stack_mask,
+            .color_space = host_float ? Tegra::ColorSpace::RGB709_Linear : Tegra::ColorSpace::RGB709,
+            .linear_unit_luminance = host_float ? VideoCore::HostFloatWindow::NitsPerUnit : u16{},
         });
 
         // The count comes from the guest's queued buffer: no more than the fences it holds.

@@ -65,6 +65,9 @@ enum class ImageFlagBits : u32 {
     NonContiguous = 1 << 24,
     GuestReplacedContents = 1 << 25,
     CompactLayers = 1 << 26,
+    /// A RenoDX window (video_core/host_float_window.h): the guest layout is RGBA8, the host image
+    /// RGBA16F. Never uploaded or downloaded; views of it are RGBA16F.
+    HostFloat = 1 << 27,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 

@@ -776,24 +776,15 @@ constexpr std::array HYRULE_COMPOSITOR_RECORDS{
     BuiltinPatchRecord{0x1F7F68C, HYRULE_COMPOSITOR_RGBA16F, HYRULE_COMPOSITOR_ORIGINAL},
 };
 
-// Super Mario Bros. Wonder (v1.2.0): the game's window and its R11G11B10F targets become RGBA16F.
-// The window format is a `mov w8, #imm` (0x25 RGBA8 -> 0x29 RGBA16F); in the engine texture-format
-// table, enum 26 (R11G11B10F) maps to NVN RGBA16F, and its per-format info row is replaced by the
-// RGBA16F row (43) so the size and reverse lookups agree.
-constexpr std::array<u8, 4> WONDER_WINDOW_RGBA8{0xA8, 0x04, 0x80, 0x52};
-constexpr std::array<u8, 4> WONDER_WINDOW_RGBA16F{0x28, 0x05, 0x80, 0x52};
-constexpr std::array<u8, 4> WONDER_R11G11B10F_NVN{0x3F, 0x00, 0x00, 0x00};
-constexpr std::array<u8, 4> WONDER_RGBA16F_NVN{0x29, 0x00, 0x00, 0x00};
-constexpr std::array<u8, 20> WONDER_R11G11B10F_ROW{0x0B, 0x0B, 0x0A, 0x00, 0x02, 0x01, 0x00,
-                                                   0xFF, 0x04, 0x03, 0x00, 0x00, 0x01, 0x01,
-                                                   0x01, 0x00, 0x01, 0x00, 0x00, 0x00};
-constexpr std::array<u8, 20> WONDER_RGBA16F_ROW{0x10, 0x10, 0x10, 0x10, 0x01, 0x00, 0x03,
-                                                0x02, 0x08, 0x04, 0x00, 0x00, 0x01, 0x00,
-                                                0x01, 0x00, 0x01, 0x00, 0x00, 0x00};
+// Super Mario Bros. Wonder (v1.2.0): the guest patch only makes the bloom chain RGBA16F. The aglblm
+// constructor's default format (`mov w10, #imm`, 26 R11G11B10F -> 43 RGBA16F) is at main+0x3A4D64.
+// The game's window and main scene buffer become RGBA16F on the host side in video_core
+// (host_float_window.h), gated on this add-on: the Switch 1 NVN rejects an RGBA16F display texture,
+// and the shared engine format table can't be changed (level loads failed).
+constexpr std::array<u8, 4> WONDER_BLOOM_R11G11B10F{0x4A, 0x03, 0x80, 0x52};  // mov w10, #26
+constexpr std::array<u8, 4> WONDER_BLOOM_RGBA16F{0x6A, 0x05, 0x80, 0x52};     // mov w10, #43
 constexpr std::array WONDER_COMPOSITOR_RECORDS{
-    BuiltinPatchRecord{0x5BBBB8, WONDER_WINDOW_RGBA16F, WONDER_WINDOW_RGBA8},
-    BuiltinPatchRecord{0x2B73278, WONDER_RGBA16F_ROW, WONDER_R11G11B10F_ROW},
-    BuiltinPatchRecord{0x2B7381C, WONDER_RGBA16F_NVN, WONDER_R11G11B10F_NVN},
+    BuiltinPatchRecord{0x3A4D64, WONDER_BLOOM_RGBA16F, WONDER_BLOOM_R11G11B10F},
 };
 
 constexpr std::array BUILTIN_PATCHES{
@@ -980,9 +971,9 @@ constexpr std::array BUILTIN_PATCHES{
         .records = WONDER_COMPOSITOR_RECORDS,
         .off_by_default = true,
         .description = "RenoDX Compositor patch, for use with the Super Mario Bros. Wonder RenoDX "
-                       "add-on. The game's window becomes an FP16 scRGB image and its R11G11B10F "
-                       "buffers become RGBA16F, which uses more GPU memory bandwidth. The image is "
-                       "dimmer without the add-on. Restart the game to apply.",
+                       "add-on. Bloom, scene and window become RGBA16F, which uses more GPU memory "
+                       "bandwidth. The window is presented as FP16 scRGB and is dimmer without the "
+                       "add-on. Restart the game to apply.",
     },
     BuiltinPatch{
         .name = "60 FPS (built-in)",

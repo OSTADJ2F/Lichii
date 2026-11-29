@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include "video_core/gpu_logging/gpu_logging.h"
+#include "video_core/host_float_window.h"
 #include "video_core/nx2.h"
 #include "video_core/fsr.h"
 #include "video_core/render_trace.h"
@@ -490,6 +491,45 @@ constexpr u64 MaxFreeTranscodeBytes = u64{256} << 20;
 [[nodiscard]] bool IsCubeCompatible(const Device& device, const ImageInfo& info) {
     return info.type == ImageType::e2D && info.resources.layers >= 6 &&
            info.size.width == info.size.height && !device.HasBrokenCubeImageCompatibility();
+}
+
+/// Whether the image is a RenoDX window: its address is a recorded display buffer
+/// (video_core/host_float_window.h) and it is the RGBA8 target the game draws the window into.
+[[nodiscard]] bool IsHostFloatWindow(const ImageInfo& info, DAddr cpu_addr) {
+    const auto window = VideoCore::HostFloatWindow::Registry::Instance().Find(cpu_addr);
+    if (!window) {
+        return false;
+    }
+    const bool eligible = (info.format == PixelFormat::A8B8G8R8_UNORM ||
+                           info.format == PixelFormat::A8B8G8R8_SRGB) &&
+                          info.type == ImageType::e2D && info.resources.layers == 1 &&
+                          info.resources.levels == 1 && info.num_samples == 1;
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_INFO(Render_Vulkan,
+                 "RenoDX window image at {:#x}: guest buffer {}x{}, image {}x{} {}, host image {}",
+                 cpu_addr, window->width, window->height, info.size.width, info.size.height,
+                 info.format, eligible ? "RGBA16F" : "unchanged (not an RGBA8 2D target)");
+    }
+    return eligible;
+}
+
+/// Whether the image is the main scene colour buffer: a window-sized guest B10G11R11_UFLOAT 2D
+/// image with the RenoDX gate open. Its host image is RGBA16F; pipelines match by format and size.
+[[nodiscard]] bool IsHostFloatScene(const ImageInfo& info, DAddr cpu_addr) {
+    if (info.format != PixelFormat::B10G11R11_FLOAT || info.type != ImageType::e2D ||
+        info.resources.layers != 1 || info.resources.levels != 1 || info.num_samples != 1 ||
+        !VideoCore::HostFloatWindow::IsSceneTarget(info.size.width, info.size.height) ||
+        !VideoCore::HostFloatWindow::Registry::Instance().GateOpen()) {
+        return false;
+    }
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        LOG_INFO(Render_Vulkan,
+                 "RenoDX scene image upgraded: address={:#x}, guest {}x{}, format {} -> RGBA16F",
+                 cpu_addr, info.size.width, info.size.height, info.format);
+    });
+    return true;
 }
 
 [[nodiscard]] VkImageCreateInfo MakeImageCreateInfo(const Device& device, const ImageInfo& info,
@@ -2806,6 +2846,16 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
         src.info.format != dst.info.format) {
         return;
     }
+    if (True(src.flags & ImageFlagBits::HostFloat) != True(dst.flags & ImageFlagBits::HostFloat)) {
+        // RGBA16F and RGBA8 host images are not size-compatible for a copy.
+        static std::atomic<u32> skipped{};
+        if (skipped.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan, "Skipped a copy between a RenoDX window ({:#x}) and {:#x}",
+                        True(src.flags & ImageFlagBits::HostFloat) ? src.cpu_addr : dst.cpu_addr,
+                        True(src.flags & ImageFlagBits::HostFloat) ? dst.cpu_addr : src.cpu_addr);
+        }
+        return;
+    }
     boost::container::small_vector<VideoCommon::ImageCopy, 16> host_copies;
     copies = HostImageCopies(dst, src, copies, host_copies);
     if (copies.empty())
@@ -3244,17 +3294,25 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     const bool layered = UsesSparseLayers(device, info, gpu_addr_);
     const bool sparse_tiles = UsesSparseTiles(device, info, gpu_addr_);
     const bool unwritten = !layered && !sparse_tiles && IsUnwrittenSparse(device, info, gpu_addr_);
+    if (IsHostFloatWindow(info, cpu_addr_) || IsHostFloatScene(info, cpu_addr_)) {
+        flags |= ImageFlagBits::HostFloat;
+    }
+    const bool host_float = True(flags & ImageFlagBits::HostFloat);
     const auto view_formats = IsHugeAstcArray(device, info) || IsUnevenMipRgba8Astc(device, info)
                                   ? std::span<const VkFormat>{HugeAstcViewFormats}
                               : IsOpaqueBc1Astc(device, info)
                                   ? std::span<const VkFormat>{OpaqueAstcViewFormats}
-                                  : runtime_.ViewFormats(info.format);
+                                  : runtime_.ViewFormats(host_float ? PixelFormat::R16G16B16A16_FLOAT
+                                                                    : info.format);
     const auto format_override = AstcHostFormat(device, info);
     const auto make = [&](const ImageInfo& host, bool sparse = false, bool aliased = false) {
         return MakeImage(device, runtime_.memory_allocator, host, view_formats, format_override,
                          sparse, aliased, true);
     };
-    const ImageInfo host = TrimmedHostInfo(device, info, host_level_offset);
+    ImageInfo host = TrimmedHostInfo(device, info, host_level_offset);
+    if (host_float) {
+        host.format = PixelFormat::R16G16B16A16_FLOAT;
+    }
     original_image = make(host, layered || sparse_tiles || unwritten,
                           sparse_tiles && SparseTilesModeOf(device) == SparseTilesMode::Aliased);
     if (original_image.IsUnbacked()) {
@@ -3407,6 +3465,9 @@ void Image::AllocateComputeUnswizzleBuffer(u32 max_slices) {
 
 void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
                          std::span<const VideoCommon::BufferImageCopy> copies) {
+    if (True(flags & ImageFlagBits::HostFloat)) {
+        return; // the guest's RGBA8 bytes are not this image's texels
+    }
     boost::container::small_vector<VideoCommon::BufferImageCopy, 16> host_copies;
     if (HostMipLevels() < static_cast<u32>(info.resources.levels)) {
         VideoCommon::AppendHostMipEntries(
@@ -3535,6 +3596,9 @@ void Image::DownloadMemory(VkBuffer buffer, size_t offset,
 
 void Image::DownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t> offsets_span,
                             std::span<const VideoCommon::BufferImageCopy> copies) {
+    if (True(flags & ImageFlagBits::HostFloat)) {
+        return; // never read back: the guest does not read its window
+    }
     boost::container::small_vector<VideoCommon::BufferImageCopy, 16> host_copies;
     if (HostMipLevels() < static_cast<u32>(info.resources.levels)) {
         VideoCommon::AppendHostMipEntries(
@@ -3826,8 +3890,9 @@ PixelFormat Image::HostFormat() const {
 VkImageView Image::StorageImageView(s32 level) noexcept {
     auto& view = storage_image_views[level];
     if (!view) {
-        auto format_info =
-            MaxwellToVK::SurfaceFormat(runtime->device, FormatType::Optimal, true, info.format);
+        auto format_info = MaxwellToVK::SurfaceFormat(
+            runtime->device, FormatType::Optimal, true,
+            True(flags & ImageFlagBits::HostFloat) ? PixelFormat::R16G16B16A16_FLOAT : info.format);
         if (WillUseAcceleratedAstcDecode(runtime->device, info)) {
             format_info.format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         }
@@ -4499,8 +4564,11 @@ bool Image::ScaleUp(bool ignore) {
         auto scaled_info = info;
         scaled_info.size.width = scaled_width;
         scaled_info.size.height = scaled_height;
+        if (True(flags & ImageFlagBits::HostFloat)) {
+            scaled_info.format = PixelFormat::R16G16B16A16_FLOAT;
+        }
         scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
-                                 runtime->ViewFormats(info.format));
+                                 runtime->ViewFormats(scaled_info.format));
         ignore = false;
     }
     current_image = &Image::scaled_image;
@@ -4649,6 +4717,14 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
     }
 
     const VkImageAspectFlags aspect_mask = ImageViewAspectMask(info);
+    bool scene_without_alpha = false;
+    if (True(image.flags & ImageFlagBits::HostFloat) &&
+        VideoCore::Surface::GetFormatType(format) == VideoCore::Surface::SurfaceType::ColorTexture &&
+        VideoCore::Surface::BytesPerBlock(format) == 4) {
+        // Every 32-bit view of a RenoDX window or scene is a view of its RGBA16F host image.
+        scene_without_alpha = format == PixelFormat::B10G11R11_FLOAT;
+        format = PixelFormat::R16G16B16A16_FLOAT;
+    }
     std::array<SwizzleSource, 4> swizzle{
         SwizzleSource::R,
         SwizzleSource::G,
@@ -4660,6 +4736,10 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
         TryTransformSwizzleIfNeeded(format, swizzle,
                         device->MustEmulateBGR565(),
                         !device->IsExt4444FormatsSupported());
+        if (scene_without_alpha) {
+            // The guest format has no alpha: sampling it reads 1, not the RGBA16F alpha.
+            std::ranges::replace(swizzle, SwizzleSource::A, SwizzleSource::OneFloat);
+        }
         if ((aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0) {
             std::ranges::transform(swizzle, swizzle.begin(), ConvertGreenRed);
             SanitizeDepthStencilSwizzle(swizzle, device->SupportsDepthStencilSwizzleOne());

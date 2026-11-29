@@ -436,7 +436,7 @@ TEST_CASE("Wonder Switch 2 Edition 60 FPS pins its rate and interval together", 
     }
 }
 
-TEST_CASE("Wonder RenoDX Compositor is an opt-in patch of the window and format tables",
+TEST_CASE("Wonder RenoDX Compositor is an opt-in patch of the bloom format default",
           "[patch_manager][wonder_compositor]") {
     constexpr u64 TitleId = 0x010015100B514000;
     constexpr std::string_view Name = "RenoDX Compositor (built-in)";
@@ -446,13 +446,7 @@ TEST_CASE("Wonder RenoDX Compositor is an opt-in patch of the window and format 
         std::vector<u8> replacement;
     };
     const std::array Sites{
-        Site{0x5BBBB8, {0xA8, 0x04, 0x80, 0x52}, {0x28, 0x05, 0x80, 0x52}},
-        Site{0x2B73278,
-             {0x0B, 0x0B, 0x0A, 0x00, 0x02, 0x01, 0x00, 0xFF, 0x04, 0x03,
-              0x00, 0x00, 0x01, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00},
-             {0x10, 0x10, 0x10, 0x10, 0x01, 0x00, 0x03, 0x02, 0x08, 0x04,
-              0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00}},
-        Site{0x2B7381C, {0x3F, 0x00, 0x00, 0x00}, {0x29, 0x00, 0x00, 0x00}},
+        Site{0x3A4D64, {0x4A, 0x03, 0x80, 0x52}, {0x6A, 0x05, 0x80, 0x52}},
     };
     PatchManagerTestContext context;
     const auto manager = context.Manager(TitleId);
@@ -465,7 +459,7 @@ TEST_CASE("Wonder RenoDX Compositor is an opt-in patch of the window and format 
     header.magic = Common::MakeMagic('N', 'S', 'O', '0');
     header.build_id = {0xFF, 0x77, 0x3E, 0x90, 0x97, 0x2D, 0x54, 0x4E, 0xB7, 0x94,
                        0x06, 0xEA, 0xA6, 0x53, 0x96, 0xD5, 0x3C, 0x43, 0xEF, 0xB9};
-    std::vector<u8> nso(sizeof(header) + 0x2B7381C + 0x10);
+    std::vector<u8> nso(sizeof(header) + 0x3A4D64 + 0x10);
     std::memcpy(nso.data(), &header, sizeof(header));
     for (const auto& site : Sites) {
         std::ranges::copy(site.original, nso.begin() + sizeof(header) + site.offset);

@@ -38,6 +38,7 @@
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/nup_container.h"
 #include "core/file_sys/patch_manager.h"
+#include "video_core/host_float_window.h"
 #include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs_factory.h"
@@ -611,6 +612,15 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        {
+            // Open the RenoDX host-float gate before any GPU work (video_core/host_float_window.h).
+            namespace Window = VideoCore::HostFloatWindow;
+            const auto addons = Settings::values.disabled_addons.find(params.program_id);
+            Window::Registry::Instance().SetGate(
+                addons != Settings::values.disabled_addons.end() &&
+                Window::IsEnabled(params.program_id, addons->second,
+                                  FileSys::EnabledAddonKey(Window::AddonName)));
+        }
 
         // Track launch time for frontend launches
         LaunchTimestampCache::SaveLaunchTimestamp(params.program_id);

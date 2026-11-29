@@ -110,8 +110,13 @@ public:
                            std::shared_ptr<NvGraphicBuffer> buffer);
     ~GraphicBuffer();
 
+    GraphicBuffer(const GraphicBuffer&) = delete;
+    GraphicBuffer& operator=(const GraphicBuffer&) = delete;
+
 private:
     Service::Nvidia::NvCore::NvMap* m_nvmap{};
+    // Device address recorded as the game window (video_core/host_float_window.h), or 0.
+    DAddr m_window_address{};
 };
 
 } // namespace Service::android
