@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -169,7 +170,7 @@ constexpr std::array<std::pair<Common::FS::EdenPath, const char*>, 4> TestDirect
     {Common::FS::EdenPath::DumpDir, "dump"},
 }};
 
-void WriteIps(const std::filesystem::path& path, u32 word, size_t offset = PatchOffset) {
+void WriteIps(const std::filesystem::path& path, std::span<const u8> bytes, size_t offset) {
     const bool ips32 = offset > 0xFFFFFF;
     std::vector<u8> ips =
         ips32 ? std::vector<u8>{'I', 'P', 'S', '3', '2'} : std::vector<u8>{'P', 'A', 'T', 'C', 'H'};
@@ -179,17 +180,21 @@ void WriteIps(const std::filesystem::path& path, u32 word, size_t offset = Patch
     ips.push_back(static_cast<u8>(offset >> 16));
     ips.push_back(static_cast<u8>(offset >> 8));
     ips.push_back(static_cast<u8>(offset));
-    ips.push_back(0);
-    ips.push_back(sizeof(word));
-    for (size_t i = 0; i < sizeof(word); ++i) {
-        ips.push_back(static_cast<u8>(word >> (i * 8)));
-    }
+    ips.push_back(static_cast<u8>(bytes.size() >> 8));
+    ips.push_back(static_cast<u8>(bytes.size()));
+    ips.insert(ips.end(), bytes.begin(), bytes.end());
     if (ips32) {
         ips.push_back('E');
     }
     ips.insert(ips.end(), {'E', 'O', 'F'});
     std::ofstream file{path, std::ios::binary};
     file.write(reinterpret_cast<const char*>(ips.data()), static_cast<std::streamsize>(ips.size()));
+}
+
+void WriteIps(const std::filesystem::path& path, u32 word, size_t offset = PatchOffset) {
+    std::array<u8, sizeof(word)> bytes;
+    std::memcpy(bytes.data(), &word, sizeof(word));
+    WriteIps(path, bytes, offset);
 }
 
 class PatchManagerTestContext {
@@ -234,6 +239,14 @@ public:
     FileSys::PatchManager Manager(u64 title_id = OcarinaTitleId) {
         return FileSys::PatchManager{title_id, system->GetFileSystemController(),
                                      system->GetContentProvider()};
+    }
+
+    void WriteUserMod(u64 title_id, std::string_view build_id_hex,
+                      std::span<const u8> ips) const {
+        const auto exefs = root / "load" / fmt::format("{:016X}", title_id) / "UserMod" / "exefs";
+        std::filesystem::create_directories(exefs);
+        std::ofstream file{exefs / fmt::format("{}.ips", build_id_hex), std::ios::binary};
+        file.write(reinterpret_cast<const char*>(ips.data()), static_cast<std::streamsize>(ips.size()));
     }
 
     void WriteCheat(std::string_view cheat) const {
@@ -1569,6 +1582,119 @@ TEST_CASE("Star Fox RenoDX Compositor is an opt-in patch of both format selectio
             }));
         }
     }
+}
+
+TEST_CASE("Hyrule Warriors RenoDX Compositor is an opt-in patch of the surface-format table",
+          "[patch_manager][hyrule_compositor]") {
+    constexpr u64 TitleId = 0x04003F40232DE000;
+    constexpr std::string_view Name = "RenoDX Compositor (built-in)";
+    constexpr size_t Site = sizeof(Loader::NSOHeader) + 0x1F7F68C;
+    constexpr size_t NvnSite = sizeof(Loader::NSOHeader) + 0x1F2DF20;
+    constexpr std::array<u8, 4> NvnOriginal{0x3F, 0x00, 0x00, 0x00};
+    constexpr std::array<u8, 4> NvnReplacement{0x29, 0x00, 0x00, 0x00};
+    constexpr std::array<u8, 16> Original{0x01, 0x0B, 0x00, 0x00, 0x06, 0x0B, 0x00, 0x00,
+                                          0x01, 0x0B, 0x00, 0x00, 0x06, 0x0B, 0x00, 0x00};
+    constexpr std::array<u8, 16> Replacement{0x05, 0x15, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00,
+                                             0x05, 0x15, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00};
+    PatchManagerTestContext context;
+    const auto manager = context.Manager(TitleId);
+    Settings::values.disabled_addons.erase(TitleId);
+    SCOPE_EXIT {
+        Settings::values.disabled_addons.erase(TitleId);
+    };
+
+    Loader::NSOHeader header{};
+    header.magic = Common::MakeMagic('N', 'S', 'O', '0');
+    header.build_id = {0x65, 0x9C, 0xB2, 0x88, 0xB5, 0xC5, 0xB2, 0xB4, 0x98, 0x53,
+                       0xAD, 0xD6, 0x16, 0xC0, 0xD5, 0xBF, 0x4E, 0xA4, 0xE1, 0xBA};
+    std::vector<u8> nso(Site + Original.size() + 0x10);
+    std::memcpy(nso.data(), &header, sizeof(header));
+    std::ranges::copy(Original, nso.begin() + Site);
+    std::ranges::copy(NvnOriginal, nso.begin() + NvnSite);
+
+    SECTION("Listed unchecked with a description and not applied by default") {
+        const auto patches = manager.GetPatches();
+        const auto patch = std::ranges::find(patches, Name, &FileSys::Patch::name);
+        REQUIRE(patch != patches.end());
+        CHECK(patch->off_by_default);
+        CHECK_FALSE(patch->enabled);
+        CHECK_FALSE(patch->description.empty());
+        CHECK_FALSE(manager.HasNSOPatch(header.build_id, "main"));
+        REQUIRE(manager.PatchNSO(nso, "main") == nso);
+    }
+
+    SECTION("Checked in Add-Ons") {
+        Settings::values.disabled_addons[TitleId] = {FileSys::EnabledAddonKey(Name)};
+        SECTION("The format table fields and the NVN value change and nothing else") {
+            CHECK(manager.HasNSOPatch(header.build_id, "main"));
+            auto expected = nso;
+            std::ranges::copy(Replacement, expected.begin() + Site);
+            std::ranges::copy(NvnReplacement, expected.begin() + NvnSite);
+            REQUIRE(manager.PatchNSO(nso, "main") == expected);
+        }
+        SECTION("Other bytes at either site skip") {
+            for (const size_t site : {Site, NvnSite}) {
+                auto changed = nso;
+                changed[site] ^= 1;
+                REQUIRE(manager.PatchNSO(changed, "main") == changed);
+            }
+        }
+        SECTION("Other build id skips") {
+            header.build_id.back() ^= 1;
+            std::memcpy(nso.data(), &header, sizeof(header));
+            REQUIRE(manager.PatchNSO(nso, "main") == nso);
+        }
+        SECTION("Other module skips") {
+            REQUIRE(manager.PatchNSO(nso, "sdk") == nso);
+        }
+    }
+}
+
+TEST_CASE("Hyrule Warriors RenoDX Compositor agrees with the standalone IPS at the same site",
+          "[patch_manager][hyrule_compositor]") {
+    constexpr u64 TitleId = 0x04003F40232DE000;
+    constexpr std::string_view BuildIdHex = "659CB288B5C5B2B49853ADD616C0D5BF4EA4E1BA";
+    constexpr std::string_view Name = "RenoDX Compositor (built-in)";
+    // The standalone IPS32's records: file offsets 0x1F2E020 and 0x1F7F78C (module offset + 0x100).
+    constexpr size_t NvnSite = 0x1F2E020;
+    constexpr size_t Site = 0x1F7F78C;
+    // The standalone IPS32 file's bytes: "IPS32", 0x1F2E020 x4 bytes, 0x1F7F78C x16 bytes, "EEOF".
+    constexpr std::array<u8, 41> StandaloneIps{
+        0x49, 0x50, 0x53, 0x33, 0x32, 0x01, 0xF2, 0xE0, 0x20, 0x00, 0x04, 0x29, 0x00,
+        0x00, 0x00, 0x01, 0xF7, 0xF7, 0x8C, 0x00, 0x10, 0x05, 0x15, 0x00, 0x00, 0x05,
+        0x15, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00, 0x45, 0x45,
+        0x4F, 0x46};
+    constexpr std::array<u8, 4> NvnOriginal{0x3F, 0x00, 0x00, 0x00};
+    constexpr std::array<u8, 4> NvnReplacement{0x29, 0x00, 0x00, 0x00};
+    constexpr std::array<u8, 16> Original{0x01, 0x0B, 0x00, 0x00, 0x06, 0x0B, 0x00, 0x00,
+                                          0x01, 0x0B, 0x00, 0x00, 0x06, 0x0B, 0x00, 0x00};
+    constexpr std::array<u8, 16> Replacement{0x05, 0x15, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00,
+                                             0x05, 0x15, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00};
+    SCOPE_EXIT {
+        Settings::values.disabled_addons.erase(TitleId);
+    };
+
+    Loader::NSOHeader header{};
+    header.magic = Common::MakeMagic('N', 'S', 'O', '0');
+    const auto build_id = Common::HexStringToArray<20>(BuildIdHex);
+    std::ranges::copy(build_id, header.build_id.begin());
+    std::vector<u8> nso(Site + Original.size() + 0x10);
+    std::memcpy(nso.data(), &header, sizeof(header));
+    std::ranges::copy(Original, nso.begin() + Site);
+    std::ranges::copy(NvnOriginal, nso.begin() + NvnSite);
+
+    std::vector<u8> from_ips;
+    {
+        PatchManagerTestContext context;
+        context.WriteUserMod(TitleId, BuildIdHex, StandaloneIps);
+        from_ips = context.Manager(TitleId).PatchNSO(nso, "main");
+    }
+    REQUIRE(std::equal(NvnReplacement.begin(), NvnReplacement.end(), from_ips.begin() + NvnSite));
+    REQUIRE(std::equal(Replacement.begin(), Replacement.end(), from_ips.begin() + Site));
+
+    PatchManagerTestContext context;
+    Settings::values.disabled_addons[TitleId] = {FileSys::EnabledAddonKey(Name)};
+    REQUIRE(context.Manager(TitleId).PatchNSO(nso, "main") == from_ips);
 }
 
 TEST_CASE("FPS Unlock guards the OoT day/night clock carry", "[patch_manager][oot_carry]") {

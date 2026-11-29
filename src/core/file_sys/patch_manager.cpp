@@ -758,6 +758,23 @@ constexpr std::array STARFOX_COMPOSITOR_RECORDS{
     BuiltinPatchRecord{0xB8E0124, STARFOX_COMPOSITOR_FLOAT, STARFOX_COMPOSITOR_ORIGINAL},
 };
 
+// Hyrule Warriors: Age of Imprisonment: entry 0 of the engine's surface-format table (read-only
+// data at main+0x1F7F688, fields 1-4) maps RGBA8 and RGBA8_SRGB to engine format 0x1505 (RGBA16F).
+constexpr std::array<u8, 16> HYRULE_COMPOSITOR_ORIGINAL{0x01, 0x0B, 0x00, 0x00, 0x06, 0x0B,
+                                                        0x00, 0x00, 0x01, 0x0B, 0x00, 0x00,
+                                                        0x06, 0x0B, 0x00, 0x00};
+constexpr std::array<u8, 16> HYRULE_COMPOSITOR_RGBA16F{0x05, 0x15, 0x00, 0x00, 0x05, 0x15,
+                                                       0x00, 0x00, 0x05, 0x15, 0x00, 0x00,
+                                                       0x05, 0x15, 0x00, 0x00};
+// R11G11B10F scene/bloom/tonemap targets -> RGBA16F (banding in HDR glows): the NVN value of engine
+// format 0x0F05 in the engine-to-NVN format table at main+0x1F2DE34.
+constexpr std::array<u8, 4> HYRULE_R11G11B10F_NVN{0x3F, 0x00, 0x00, 0x00};
+constexpr std::array<u8, 4> HYRULE_RGBA16F_NVN{0x29, 0x00, 0x00, 0x00};
+constexpr std::array HYRULE_COMPOSITOR_RECORDS{
+    BuiltinPatchRecord{0x1F2DF20, HYRULE_RGBA16F_NVN, HYRULE_R11G11B10F_NVN},
+    BuiltinPatchRecord{0x1F7F68C, HYRULE_COMPOSITOR_RGBA16F, HYRULE_COMPOSITOR_ORIGINAL},
+};
+
 constexpr std::array BUILTIN_PATCHES{
     // Ocarina of Time takes its "dynamic resolution disabled" path, so the 3D renders at full scale
     // instead of following the GPU-time controller down to its 480p floor.
@@ -910,6 +927,18 @@ constexpr std::array BUILTIN_PATCHES{
         .description = "RenoDX Compositor patch, for use with the Star Fox RenoDX add-on. The "
                        "game's float display buffers use a wider float format, which uses more "
                        "GPU memory bandwidth. Restart the game to apply.",
+    },
+    BuiltinPatch{
+        .name = "RenoDX Compositor (built-in)",
+        .title_id = 0x04003F40232DE000,
+        .module = "main",
+        .build_id = "659CB288B5C5B2B49853ADD616C0D5BF4EA4E1BA",
+        .records = HYRULE_COMPOSITOR_RECORDS,
+        .off_by_default = true,
+        .description = "RenoDX Compositor patch, for use with the Hyrule Warriors: Age of "
+                       "Imprisonment RenoDX add-on. The game's 8-bit render targets and its "
+                       "display image become RGBA16F, and its R11G11B10F scene buffers become "
+                       "RGBA16F, which uses more GPU memory bandwidth. Restart the game to apply.",
     },
     BuiltinPatch{
         .name = "Full Scene Resolution with FXAA (built-in)",
